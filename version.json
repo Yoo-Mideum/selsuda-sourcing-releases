@@ -1,19 +1,19 @@
 {
- "latest": "5.13",
- "note": "이미 올린 상품은 엑셀 맨 아래로 (자동등록에 물어봄)",
+ "latest": "5.14",
+ "note": "엑셀 저장이 빨라지고, 만드는 동안 '만들고 있어요' 안내가 나옵니다",
  "url": "https://github.com/Yoo-Mideum/selsuda-sourcing-releases/releases/latest",
  "patch": {
   "base": "https://raw.githubusercontent.com/Yoo-Mideum/selsuda-sourcing-releases/main/payload/",
   "files": [
    {
     "path": "manifest.json",
-    "sha256": "15a22df0f725050e21b0739699e0560b2c5f4dc7fd2444471b67ac3233cc3f11",
+    "sha256": "c3257fae54b1afbcb6f65f903392d14e2385f3328889065e3faccfb5c89b7af7",
     "size": 1175
    },
    {
     "path": "background.js",
-    "sha256": "758331568a06724ba790c7c9818361f03bc98984dc2a5ec07ae373bd33b7d4c4",
-    "size": 315327
+    "sha256": "698cc4b17db0496ebc397992767000cc9a9b0856e0ea4f49f241cef168cbeffc",
+    "size": 318877
    },
    {
     "path": "config.js",
@@ -22,13 +22,13 @@
    },
    {
     "path": "sidepanel.html",
-    "sha256": "72b2c43d6f050b46ab898036c59f17ec0c2748e72e3f7c3edfe80aeb4277c3fd",
-    "size": 21825
+    "sha256": "61aef9dbc44e993af382260ec03f048f051e770ecffb496d159e17025574782e",
+    "size": 21907
    },
    {
     "path": "sidepanel.js",
-    "sha256": "1327098265affc153949d8d9f4f51959a84ee03daac6b94a9f19f94422bdc0bd",
-    "size": 36652
+    "sha256": "ff83b5c7490d10b2ea82c87832719fcfc9db0dbbdcd0f042e464e5b019eb48a0",
+    "size": 39326
    },
    {
     "path": "xlsx.full.min.js",

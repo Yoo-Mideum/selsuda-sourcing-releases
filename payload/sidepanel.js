@@ -14,6 +14,8 @@ function showView(id) {
     for (const v of VIEWS) { const el = $(v); if (el) el.hidden = (v !== id); }
 }
 
+let csvBusy = false;   // 엑셀 만드는 중 (v5.14) — 그동안 버튼을 잠근다
+
 function setMsg(id, kind, text) {
     const el = $(id);
     el.className = 'msg' + (kind ? ' ' + kind : '');
@@ -340,10 +342,48 @@ function bindMainEvents() {
             setMsg('run-error', 'ok', '⛔ 바로 멈췄어요. 보던 키워드는 대기줄 맨 앞에, 결과는 저장돼 있어요. [▶ 시작]을 누르면 이어서 봐요.');
         });
     });
+    // [💾 엑셀 저장] — 만드는 동안 "만들고 있어요" 를 보여주고, 파일이 다 받아지면 알려준다 (v5.14)
     $('btn-csv').addEventListener('click', () => {
+        if (csvBusy) return;
+        csvBusy = true;
+        const btn = $('btn-csv');
+        btn.disabled = true;
+        btn.innerText = '⏳ 만드는 중...';
+        const t0 = Date.now();
+        const tick = () => {
+            const sec = Math.round((Date.now() - t0) / 1000);
+            setMsg('csv-msg', 'info', '⏳ 엑셀을 만들고 있어요. 잠시만 기다려주세요... (' + sec + '초)'
+                + (sec >= 20 ? '\n상품이 많거나 자동등록에 "이미 올린 상품" 을 물어보는 중이라 조금 걸려요.' : ''));
+        };
+        tick();
+        const timer = setInterval(tick, 1000);
+        let finished = false;
+        const finish = (kind, text) => {
+            if (finished) return;
+            finished = true;
+            clearInterval(timer);
+            clearTimeout(guard);
+            csvBusy = false;
+            btn.innerText = '💾 엑셀 저장';
+            btn.disabled = false;
+            setMsg('csv-msg', kind, text);
+        };
+        //  3분이 지나도 답이 없으면 버튼을 풀어준다 (파일은 뒤에서 마저 받아질 수 있다)
+        const guard = setTimeout(() => finish('err',
+            '⚠️ 3분이 지나도 끝나지 않았어요. 다운로드 › 셀수다결과 › 소싱결과 폴더를 확인해 보시고, 없으면 한 번 더 눌러 주세요.'), 180000);
         chrome.runtime.sendMessage({ action: 'v2:exportCsv' }, (res) => {
-            if (chrome.runtime.lastError) return;
-            if (res && !res.ok) setMsg('run-error', 'err', res.error || 'CSV 저장에 실패했어요.');
+            if (chrome.runtime.lastError) {
+                finish('err', '⚠️ 엑셀을 만들다 연결이 끊겼어요. 한 번 더 눌러 주세요.');
+                return;
+            }
+            if (!res || !res.ok) { finish('err', '⚠️ ' + ((res && res.error) || '엑셀 저장에 실패했어요.')); return; }
+            if (res.empty) { finish('err', '아직 저장할 결과가 없어요.'); return; }
+            const sec = Math.max(1, Math.round((Date.now() - t0) / 1000));
+            let text = '✅ 엑셀을 다 받았어요 (' + sec + '초)\n다운로드 › 셀수다결과 › 소싱결과 › 소싱결과_최신.xlsx';
+            if (res.regHits) text += '\n이미 올린 ' + res.regHits + '칸은 「등록용」 맨 아래로 뺐어요.';
+            if (res.regPartial) text += '\n(자동등록 확인이 오래 걸려 일부 칸은 확인하지 못했어요. 한 번 더 누르면 나머지를 확인해요.)';
+            if (res.notDone) text = '✅ 엑셀을 만들었어요 (' + sec + '초). 크롬 아래쪽·오른쪽 위 다운로드 표시를 확인해 주세요.\n다운로드 › 셀수다결과 › 소싱결과 › 소싱결과_최신.xlsx';
+            finish('ok', text);
         });
     });
     // [지금 적용] — 확장을 새로고침해 새 버전으로 갈아탄다.
@@ -642,7 +682,7 @@ function renderState(s) {
         : (s.pendingCount > 0 && s.queue.length === 0 ? '▶ 이어보기' : '▶ 시작');
     $('btn-stop').disabled = !s.running || s.stopRequested;
     $('btn-stop').innerText = (s.running && s.stopRequested) ? '⏳ 중지 중' : '⏹ 중지';
-    $('btn-csv').disabled = s.resultCount === 0;
+    $('btn-csv').disabled = csvBusy || s.resultCount === 0;
     $('btn-clear').disabled = s.running;
 }
 

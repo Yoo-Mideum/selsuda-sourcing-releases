@@ -678,7 +678,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         return true;
     }
     if (request.action === 'v2:exportCsv') {
-        exportAll().then(() => sendResponse({ ok: true }))
+        exportAll().then((r) => sendResponse(Object.assign({ ok: true }, r || {})))
                    .catch(e => sendResponse({ ok: false, error: String(e) }));
         return true;
     }
@@ -3582,7 +3582,7 @@ async function saveWorkbook(sheets, filename, overwrite) {
     // 결과는 늘 "다운로드\셀수다결과\" 밑에 종류별 폴더로 모은다
     // (filename 에 "소싱결과/..." 처럼 하위폴더를 붙여 넘긴다)
     // overwrite=true 면 같은 이름을 덮어쓴다(다음사냥감처럼 최신 1개만 남길 때).
-    await chrome.downloads.download({
+    return await chrome.downloads.download({      // 다운로드 번호를 돌려준다 (끝났는지 기다릴 때 씀)
         url: 'data:application/vnd.openxmlformats-officedocument.spreadsheetml.sheet;base64,' + b64,
         filename: '셀수다결과/' + filename,
         conflictAction: overwrite ? 'overwrite' : 'uniquify'
@@ -3903,6 +3903,7 @@ async function harvestTailKeywords(cat, money) {
 //   ★함정(11-24 루크 PC 실측): 그 PC 의 네이버 API 가 안 되면(허용 IP 아님 → 토큰 403) 자동등록 b191 은
 //     "상품 없음" 으로 잘못 보고 등록 기록을 지운다. 그래서 자동등록이 스토어 이름을 받아 올 때(= API 가 될 때)만 묻는다.
 const REG_CHECK = { port: 0, portAt: 0, why: '', cache: new Map() };
+const REG_CHECK_BUDGET_MS = 15000;   // (v5.14) '이미 올린 것' 확인에 쓰는 최대 시간
 const REG_PORTS = [];
 for (let p = 8732; p < 8760; p++) REG_PORTS.push(p);
 
@@ -3931,12 +3932,14 @@ async function regFetchJson(url, ms) {
 async function findAutoregPort() {
     if (REG_CHECK.portAt && Date.now() - REG_CHECK.portAt < 10 * 60 * 1000) return REG_CHECK.port;
     REG_CHECK.port = 0; REG_CHECK.why = '자동등록이 꺼져 있음'; REG_CHECK.portAt = Date.now();
-    for (const p of REG_PORTS) {
-        let j = null;
-        try { j = await regFetchJson('http://127.0.0.1:' + p + '/whoami', 800); } catch (_) { continue; }   // 닫힌 포트
-        if (!j || j.app !== 'selsuda-autoreg') continue;                                                 // 다른 프로그램
+    //  (v5.14) 28개 포트를 한꺼번에 두드린다 — 하나씩 두드리면 PC에 따라 최대 22초(28×0.8초)가 걸릴 수 있었다
+    const seen = await Promise.all(REG_PORTS.map(p =>
+        regFetchJson('http://127.0.0.1:' + p + '/whoami', 1500).then(j => (j && j.app === 'selsuda-autoreg') ? p : 0,
+                                                                     () => 0)));
+    for (const p of seen) {
+        if (!p) continue;
         try {
-            const si = await regFetchJson('http://127.0.0.1:' + p + '/shop_info', 15000);
+            const si = await regFetchJson('http://127.0.0.1:' + p + '/shop_info', 6000);
             if (si && si.ok && String(si.store || '').trim()) { REG_CHECK.port = p; REG_CHECK.why = ''; return p; }
         } catch (_) {}
         REG_CHECK.why = '자동등록의 네이버 연결이 안 됨';
@@ -3961,14 +3964,20 @@ async function markAlreadyRegistered(rows, wanted) {
         const c = REG_CHECK.cache.get(k);
         return !(c && now - c.at < (c.hit ? 30 : 3) * 60 * 1000);
     });
+    //  (v5.14) 전체 시간 상한. 자동등록은 '등록됨' 칸마다 네이버에 정말 있는지 묻기 때문에
+    //  올린 상품이 많은 사람은 이 단계만 몇 분이 걸릴 수 있었다(엑셀이 늦게 받아지던 원인).
+    //  상한을 넘으면 남은 칸은 이번엔 '모름'(빼지 않음)으로 두고, 다음 저장 때 이어서 묻는다(답은 기억해 둔다).
+    const deadline = Date.now() + REG_CHECK_BUDGET_MS;
     let i = 0;
     const worker = async () => {
         while (i < todo.length) {
+            const left = deadline - Date.now();
+            if (left < 300) { out.partial = true; return; }
             const k = todo[i++];
             const cut = k.indexOf('#');
             try {
                 const j = await regFetchJson('http://127.0.0.1:' + port + '/registered?catalogId=' + k.slice(0, cut)
-                                             + '&qty=' + k.slice(cut + 1), 8000);
+                                             + '&qty=' + k.slice(cut + 1), Math.min(8000, left));
                 if (j && j.ok !== false) {
                     REG_CHECK.cache.set(k, { at: Date.now(), hit: !!j.registered, info: j.info || null });
                     out.asked++;
@@ -3985,8 +3994,47 @@ async function markAlreadyRegistered(rows, wanted) {
     return out;
 }
 
+//  (v5.14) 한 번에 하나만 만든다. 판이 끝나며 자동 저장하는 중에 버튼을 또 누르거나
+//  두 번 누르면, 같은 2MB 엑셀을 두 벌 동시에 만들어 서로 느려지고 같은 파일을 두 번 덮어썼다.
+//  → 만드는 중이면 그 작업이 끝나기를 같이 기다린다.
+let _exportRun = null;
 async function exportAll() {
-    if (!S.results.length) return;
+    if (_exportRun) return _exportRun;
+    _exportRun = exportAllInner().finally(() => { _exportRun = null; });
+    return _exportRun;
+}
+
+// 다운로드가 실제로 끝날 때까지 기다린다 (최대 ms). 끝나면 true.
+function waitDownloadDone(id, ms) {
+    return new Promise((resolve) => {
+        if (!id) { resolve(false); return; }
+        let done = false;
+        const end = (v) => {
+            if (done) return;
+            done = true;
+            clearTimeout(to);
+            try { chrome.downloads.onChanged.removeListener(on); } catch (_) {}
+            resolve(v);
+        };
+        const on = (d) => {
+            if (d.id !== id || !d.state) return;
+            if (d.state.current === 'complete') end(true);
+            else if (d.state.current === 'interrupted') end(false);
+        };
+        const to = setTimeout(() => end(false), ms);
+        chrome.downloads.onChanged.addListener(on);
+        //  이미 끝나 있으면 이벤트가 안 오므로 한 번 직접 본다
+        chrome.downloads.search({ id: id }).then(a => {
+            const s = a && a[0] && a[0].state;
+            if (s === 'complete') end(true);
+            else if (s === 'interrupted') end(false);
+        }, () => {});
+    });
+}
+
+async function exportAllInner() {
+    if (!S.results.length) return { empty: true };
+    const T0 = Date.now();
     const money = await loadMoney();
 
     // 정렬 순위 (2026-09-04 사용자 지정):
@@ -4031,6 +4079,7 @@ async function exportAll() {
         S.regCheck.at = Date.now();
         if (S.regCheck.hits) console.log('[이미 올린 것] ' + S.regCheck.hits + '칸을 맨 아래로 뺐습니다');
     } catch (e) { console.debug('[이미 올린 것] 확인 건너뜀:', e && e.message); }
+    const T1 = Date.now();
 
     const sorted = expanded.slice().sort((a, b) => {
         const ra = rankOf(a), rb = rankOf(b);
@@ -4069,10 +4118,8 @@ async function exportAll() {
     // 소싱결과는 "지금까지 찾은 전부"(S.results)가 계속 누적되는 구조라,
     // 판마다 새 파일을 만들면 앞 파일을 통째로 포함한 중복 superset이 쌓인다.
     // → 최신 전체 1개로 덮어쓴다(다음사냥감과 통일). 특정 시점 보관은 사용자가 직접 복사.
-    await saveWorkbook(sheets, '소싱결과/소싱결과_최신.xlsx', true);
-
-    // [학습기록] 이번에 새로 나온 소싱 결과를 강사님 구글시트로 전송(중복 제외) — 실패해도 소싱 계속
-    try { await reportSourcingToSheet(sorted); } catch (_) {}
+    const xlsxId = await saveWorkbook(sheets, '소싱결과/소싱결과_최신.xlsx', true);
+    const T2 = Date.now();
 
     // [꼬리물기] 상한을 넘겨 이번에 못 돈 키워드는 별도의 "다음사냥감" 파일로.
     // 소싱결과와 같은 차수 표시가 붙어서 "몇 차의 남은 꼬리인지" 바로 보인다.
@@ -4142,6 +4189,21 @@ async function exportAll() {
             });
         }
     } catch (e) { console.error('[작업지시서] 저장 실패:', e); }
+
+    // 엑셀이 실제로 다 받아질 때까지 기다린다 → 패널이 "다 받았어요" 를 정확히 띄운다 (v5.14)
+    const xlsxDone = await waitDownloadDone(xlsxId, 60000);
+    const T3 = Date.now();
+    const rc = S.regCheck || {};
+    console.log('[엑셀 저장] ' + ((T3 - T0) / 1000).toFixed(1) + '초 — 이미올린것 확인 ' + ((T1 - T0) / 1000).toFixed(1)
+        + '초 · 엑셀 만들기 ' + ((T2 - T1) / 1000).toFixed(1) + '초 · 나머지/받기 ' + ((T3 - T2) / 1000).toFixed(1) + '초'
+        + (rc.partial ? ' (확인 시간 상한에 걸림)' : ''));
+
+    // [학습기록] 이번에 새로 나온 소싱 결과를 강사님 구글시트로 전송(중복 제외) — 실패해도 소싱 계속
+    //  (v5.14) 예전엔 이걸 기다린 뒤에야 등록대기·작업지시서를 받았다(구글 서버가 느리면 수 초~수십 초).
+    //  이제 파일을 다 받은 뒤 뒤에서 보낸다.
+    reportSourcingToSheet(sorted).catch(() => {});
+
+    return { ms: T3 - T0, regHits: rc.hits || 0, regPartial: !!rc.partial, notDone: !xlsxDone };
 }
 
 // 작업지시서 본문. 엑셀·CSV 와 같은 숫자에서 나온다 (따로 계산하지 않는다).
