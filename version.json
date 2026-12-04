@@ -1,19 +1,19 @@
 {
- "latest": "5.14",
- "note": "엑셀 저장이 빨라지고, 만드는 동안 '만들고 있어요' 안내가 나옵니다",
+ "latest": "5.15",
+ "note": "엑셀 저장 때 키워드 성적이 강사 시트로 함께 갑니다",
  "url": "https://github.com/Yoo-Mideum/selsuda-sourcing-releases/releases/latest",
  "patch": {
   "base": "https://raw.githubusercontent.com/Yoo-Mideum/selsuda-sourcing-releases/main/payload/",
   "files": [
    {
     "path": "manifest.json",
-    "sha256": "c3257fae54b1afbcb6f65f903392d14e2385f3328889065e3faccfb5c89b7af7",
+    "sha256": "6266053cf94393bbd7e025ff8a97722fb5cdf058c04fd369b1226796706e0469",
     "size": 1175
    },
    {
     "path": "background.js",
-    "sha256": "698cc4b17db0496ebc397992767000cc9a9b0856e0ea4f49f241cef168cbeffc",
-    "size": 318877
+    "sha256": "40be30eee41b23a98032dbf491ec9d0ff0cfb5f967acfcf2943a9ea26ac5b79d",
+    "size": 321256
    },
    {
     "path": "config.js",

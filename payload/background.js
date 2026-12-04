@@ -918,13 +918,39 @@ async function verifyMember() {
 //    같은 폴더의 소싱기록_앱스스크립트_추가분.gs 를 붙이고 새 버전으로 배포하면 켜진다.
 let _sourcingLogOff = false;
 
+// (v5.15) [키워드 성적] 키워드 하나를 다 보면 "몇 개 봐서 몇 개 건졌는지" 를 쌓아 두고,
+//  엑셀 저장 때 소싱기록과 함께 강사 시트로 보낸다. 시트가 여러 수강생 것을 모아 좋음·보통·나쁨을 매긴다.
+//  서비스워커가 죽어도 잃지 않게 저장소에 쌓는다(최근 300개까지).
+async function queueKwStat(keyword, visited, money, none) {
+    try {
+        const k = bareKw(keyword);
+        if (!k) return;
+        const list = Array.isArray(visited) ? visited : [];
+        const target = Number(money && money.targetProfit) || 0;
+        let h = 0, ok = 0, solo = 0, pf = 0;
+        for (const c of list) {
+            const v = String(c.verdict || '');
+            if (v.indexOf('등록가능') === 0) ok++;
+            if (v === '낱개신규' || Number(c.gapQty) > 0) solo++;
+            const b = Number(bestProfitOf(c));
+            if (isFinite(b) && b >= target) { h++; pf += b; }
+        }
+        const st = await chrome.storage.local.get('kwStatQueue');
+        const q = Array.isArray(st.kwStatQueue) ? st.kwStatQueue : [];
+        q.push({ id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), k: k, n: list.length, h: h, ok: ok, solo: solo, pf: Math.round(pf), none: none ? 1 : 0 });
+        await chrome.storage.local.set({ kwStatQueue: q.slice(-300) });
+    } catch (e) { console.debug('[키워드 성적] 쌓기 건너뜀:', e && e.message); }
+}
+
 async function reportSourcingToSheet(rows) {
     try {
         if (_sourcingLogOff) return;
-        if (!isScriptUrlReady() || !Array.isArray(rows) || !rows.length) return;
-        const stg = await chrome.storage.local.get(['member', 'sentSourcingKeys']);
+        if (!isScriptUrlReady()) return;
+        if (!Array.isArray(rows)) rows = [];
+        const stg = await chrome.storage.local.get(['member', 'sentSourcingKeys', 'kwStatQueue']);
         const m = stg.member;
         if (!m || !m.phone) return;
+        const kws = Array.isArray(stg.kwStatQueue) ? stg.kwStatQueue.slice(0, 300) : [];
         const sent = new Set(stg.sentSourcingKeys || []);
         const last4 = String(m.phone).replace(/[^0-9]/g, '').slice(-4);
         const pick = [];
@@ -937,7 +963,7 @@ async function reportSourcingToSheet(rows) {
             sent.add(key);                   // 같은 판 안의 중복도 즉시 제외
             if (pick.length >= 400) break;   // 한 번에 최대 400줄 (나머지는 다음 판에)
         }
-        if (!pick.length) return;
+        if (!pick.length && !kws.length) return;
         const compact = pick.map(({ r }) => ({
             k: r.searchKeyword || '',
             t: (r.sellTitle !== undefined ? r.sellTitle : r.title) || '',
@@ -952,13 +978,18 @@ async function reportSourcingToSheet(rows) {
             at: r.scrapedAt || ''
         }));
         const res = await apiCall('sourcingLog', {
-            id: m.phone, name: m.name || '', last4: last4, rows: JSON.stringify(compact)
+            id: m.phone, name: m.name || '', last4: last4, token: m.token || '',
+            rows: JSON.stringify(compact), kws: JSON.stringify(kws)
         });
         if (res && res.code === 'UNKNOWN') { _sourcingLogOff = true; return; }
         if (res && res.ok) {
             for (const { key } of pick) sent.add(key);
             const arr = [...sent].slice(-5000);   // 최근 5000개만 유지(용량 관리)
-            await chrome.storage.local.set({ sentSourcingKeys: arr });
+            //  보낸 키워드 요약만 큐에서 뺀다 (보내는 사이 새로 쌓인 것은 남긴다)
+            const now = await chrome.storage.local.get('kwStatQueue');
+            const sentIds = new Set(kws.map(x => x && x.id));
+            const rest = (Array.isArray(now.kwStatQueue) ? now.kwStatQueue : []).filter(x => !(x && sentIds.has(x.id)));
+            await chrome.storage.local.set({ sentSourcingKeys: arr, kwStatQueue: rest });
         }
     } catch (e) {
         console.debug('[소싱기록 전송] 건너뜀:', e && e.message);
@@ -4424,6 +4455,8 @@ async function processKeyword(keyword, money) {
 
     if (fresh.length === 0) {
         S.current = null;
+        //  (v5.15) 검색 결과가 아예 없는 키워드도 성적에 남긴다 ('이미 본 것만 나온 경우' 는 새 정보가 없으니 안 남김)
+        if (catalogs.length === 0) await queueKwStat(keyword, [], money, true);
         await updateModal(tabId, {
             keyword: keyword, big: '0',
             phase: '"' + keyword + '" 새로 볼 카탈로그가 없어요',
@@ -5141,6 +5174,7 @@ async function visitCatalogGroup(keyword, cats, money, resumed) {
     // ----- 키워드 집계 (이어본 만큼 합산) -----
     const tally = updateDoneEntry(keyword, visitedNow, money);
     S.current = null;
+    await queueKwStat(keyword, visitedNow, money, false);   // (v5.15) 키워드 성적 — 강사 시트로
 
     // (v5.10) [키워드 요약] 모은 카탈로그가 각각 어떻게 됐는지 진단 파일에 남긴다.
     //  리뷰 부족으로 건너뛴 것은 엑셀에 안 남아서, 2회차에 "햇반 23개 중 2개만 보임" 의 이유를 파일로 알 수 없었다.
