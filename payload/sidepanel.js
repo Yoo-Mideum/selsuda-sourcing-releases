@@ -223,6 +223,29 @@ async function reportRun(member) {
 // 메인 화면
 // ------------------------------------------------------------
 function bindMainEvents() {
+    // (v5.21) 처음 쓰는 사람용 시작 키워드 — 분야를 누르면 그 분야 키워드 5개가 대기줄에 올라간다
+    $('starter-row').addEventListener('click', (e) => {
+        const chip = e.target.closest('[data-cat]');
+        if (!chip || chip.dataset.busy) return;
+        chip.dataset.busy = '1';
+        const cat = chip.dataset.cat;
+        chrome.runtime.sendMessage({ action: 'v2:starterKeywords', category: cat }, (res) => {
+            delete chip.dataset.busy;
+            if (chrome.runtime.lastError) return;
+            if (!res || !res.ok) { setMsg('starter-msg', 'err', (res && res.error) || '키워드를 넣지 못했어요.'); return; }
+            if (!res.added.length) {
+                setMsg('starter-msg', 'err', '「' + cat + '」 시작 키워드는 이미 다 넣었거나 최근 1개월 안에 돌렸어요. 다른 분야를 눌러 보세요.');
+                return;
+            }
+            setMsg('starter-msg', 'ok', '「' + cat + '」 키워드 ' + res.added.length + '개를 대기줄에 넣었어요: ' + res.added.join(', ')
+                + (res.left ? '\n한 번 더 누르면 다른 ' + Math.min(res.left, 5) + '개를 넣어요.' : ''));
+            // 🔁 완전자동이 켜져 있으면 넣는 즉시 돌기 시작한다 (Enter 로 넣을 때와 같이)
+            if ($('set-autohunt').checked) {
+                chrome.runtime.sendMessage({ action: 'v2:start' }, () => { if (chrome.runtime.lastError) {} });
+            }
+        });
+    });
+
     // 키워드 입력: Enter -> 쉼표로 쪼개 대기줄에 추가
     $('kw-input').addEventListener('keydown', (e) => {
         if (e.key !== 'Enter') return;

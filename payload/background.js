@@ -528,6 +528,22 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         })();
         return true;
     }
+    if (request.action === 'v2:starterKeywords') {
+        // (v5.21) 처음 쓰는 사람용 — 분야 버튼 하나로 시작 키워드 5개를 대기줄에 올린다
+        (async () => {
+            const cat = String(request.category || '');
+            if (!STARTER_KEYWORDS[cat]) { sendResponse({ ok: false, error: '모르는 분야예요.' }); return; }
+            const st = await chrome.storage.local.get('kwHistory');
+            const known = new Set(S.queue.map(k => bareKw(k)));
+            if (S.current) known.add(bareKw(S.current.keyword));
+            const { picked, left } = pickStarterKeywords(cat, st.kwHistory || {}, known, STARTER_PICK);
+            for (const k of picked) S.queue.push(k);
+            persist(); broadcast();
+            if (picked.length) ensureWorker(true);
+            sendResponse({ ok: true, added: picked, left: left });
+        })();
+        return true;
+    }
     if (request.action === 'v2:kwHistoryList') {
         // 최근 1개월 안에 검색한 키워드 목록 (패널의 펼침 목록용)
         (async () => {
@@ -3927,6 +3943,39 @@ async function ensureWorkerTab() {
 // ------------------------------------------------------------
 
 const RESEARCH_MS_G = 30 * 24 * 60 * 60 * 1000;   // 재검색 제한 1개월 (2026-09-06, 3개월에서 단축)
+
+// ── [처음 쓰는 사람용 시작 키워드] (v5.21, 루크) ──
+//  무엇을 넣을지 모르는 사람이 분야 버튼 하나로 시작한다. 넓은 키워드 → 꼬리물기가 알아서 넓혀 간다.
+//  묶음(2개·3개·10개…)으로 많이 팔리는 소모품 위주. 버튼 한 번에 STARTER_PICK 개를 무작위로 고른다
+//  — 수강생이 모두 같은 키워드로 시작해 같은 카탈로그에서 부딪히지 않게.
+const STARTER_PICK = 5;
+const STARTER_KEYWORDS = {
+    '건강식품': ['오메가3', '유산균', '비타민C', '비타민D', '루테인', '밀크씨슬', '콜라겐', '마그네슘',
+                '관절영양제', '코엔자임Q10', '아연', '칼슘', '홍삼', '프로폴리스', '종합비타민', '철분'],
+    '식품': ['즉석밥', '컵밥', '라면', '생수', '견과류', '커피믹스', '캡슐커피', '참치캔',
+             '김', '두유', '단백질바', '곤약젤리', '닭가슴살', '즉석국', '누룽지', '시리얼'],
+    '생활용품': ['치약', '칫솔', '물티슈', '화장지', '키친타월', '세탁세제', '섬유유연제', '샴푸',
+                '바디워시', '핸드워시', '주방세제', '수세미', '지퍼백', '위생장갑', '건전지', '물걸레청소포'],
+    '화장품': ['마스크팩', '선크림', '토너', '앰플', '수분크림', '클렌징폼', '립밤', '핸드크림',
+              '클렌징오일', '세럼', '바디로션', '아이크림', '선스틱', '패드', '미스트', '폼클렌징']
+};
+// 그 분야에서 아직 안 넣은 것·최근 1개월 안에 안 돌린 것 중 n개를 무작위로. rnd 는 시험용.
+function pickStarterKeywords(cat, hist, known, n, nowMs, rnd) {
+    const pool = STARTER_KEYWORDS[cat] || [];
+    const r = rnd || Math.random;
+    const now = nowMs || Date.now();
+    const ok = pool.filter(k => {
+        const bk = bareKw(k);
+        if (known && known.has(bk)) return false;
+        const t = hist && hist[bk];
+        return !(t && (now - t) < RESEARCH_MS_G);
+    });
+    for (let i = ok.length - 1; i > 0; i--) {          // 섞기 (Fisher–Yates)
+        const j = Math.floor(r() * (i + 1));
+        const tmp = ok[i]; ok[i] = ok[j]; ok[j] = tmp;
+    }
+    return { picked: ok.slice(0, Math.max(0, n || STARTER_PICK)), left: Math.max(0, ok.length - (n || STARTER_PICK)) };
+}
 
 // 자주 쓰는 영문 조각 -> 한글 표기 (전부 변환될 때만 한글 사용)
 const ENG2KOR = {

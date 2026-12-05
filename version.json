@@ -1,19 +1,19 @@
 {
- "latest": "5.20",
- "note": "마지막으로 본 지 7일 지난 결과는 보관 파일로 옮겨 목록을 가볍게 하고, 그 카탈로그는 다음 검색 때 다시 봅니다",
+ "latest": "5.21",
+ "note": "뭘 넣을지 모르겠으면 분야 버튼(건강식품·식품·생활용품·화장품)을 누르면 시작 키워드 5개가 들어갑니다",
  "url": "https://github.com/Yoo-Mideum/selsuda-sourcing-releases/releases/latest",
  "patch": {
   "base": "https://raw.githubusercontent.com/Yoo-Mideum/selsuda-sourcing-releases/main/payload/",
   "files": [
    {
     "path": "manifest.json",
-    "sha256": "2465f1e05638b3c0658f91b6682281f2c3ac4821bb9d955c3bcbf5168c88c05f",
+    "sha256": "8e92ad5964d56f9f685830cf64e046fae230e3afb44f801a44012d697f2189d4",
     "size": 1175
    },
    {
     "path": "background.js",
-    "sha256": "fcba6cff842c7b752f39d77794de1b132b6350915863d4d3599699c86a3d29bc",
-    "size": 362316
+    "sha256": "cfacbe686e4c08620cc37ac1b028b7727bd78d5ae606bc92e7b6c08963e5d7a2",
+    "size": 365591
    },
    {
     "path": "config.js",
@@ -22,13 +22,13 @@
    },
    {
     "path": "sidepanel.html",
-    "sha256": "6b2d7f0594ebd9f62f1e7dc1a4942e281ff4a1a83ad468eaef05862c1a163bc0",
-    "size": 21073
+    "sha256": "67a394ccba2a88d8540498f4cd5d85f5fa6714f0dec043e5d5fbabc232e4d2ea",
+    "size": 21557
    },
    {
     "path": "sidepanel.js",
-    "sha256": "e3504cc07925550dbfc2b67188d4488145f3b8c9909fe4f7faeee1d3e67fa252",
-    "size": 41487
+    "sha256": "7f9392b7d280d772a3a6103812e6c500066d81c5a81ea591e884f4c50d8e8dde",
+    "size": 43006
    },
    {
     "path": "xlsx.full.min.js",
