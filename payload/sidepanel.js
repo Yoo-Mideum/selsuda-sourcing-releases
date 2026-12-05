@@ -387,7 +387,10 @@ function bindMainEvents() {
                 return;
             }
             if (!res || !res.ok) { finish('err', '⚠️ ' + ((res && res.error) || '엑셀 저장에 실패했어요.')); return; }
-            if (res.empty) { finish('err', '아직 저장할 결과가 없어요.'); return; }
+            //  (v5.20) 7일 지난 결과는 보관 파일로 옮긴다
+            const prText = (res.pruned && res.pruned.moved)
+                ? '7일 지난 결과 ' + res.pruned.moved + '개는 보관 파일로 옮겼어요.\n다운로드 › 셀수다결과 › 소싱결과 › 보관' : '';
+            if (res.empty) { finish(prText ? 'ok' : 'err', prText || '아직 저장할 결과가 없어요.'); return; }
             const sec = Math.max(1, Math.round((Date.now() - t0) / 1000));
             let text = '✅ 엑셀을 다 받았어요 (' + sec + '초)\n다운로드 › 셀수다결과 › 소싱결과 › 소싱결과_최신.xlsx';
             if (res.regHits) text += '\n이미 올린 ' + res.regHits + '칸은 「등록용」 맨 아래로 뺐어요.';
@@ -395,6 +398,7 @@ function bindMainEvents() {
             if (res.notDone) text = '✅ 엑셀을 만들었어요 (' + sec + '초). 크롬 아래쪽·오른쪽 위 다운로드 표시를 확인해 주세요.\n다운로드 › 셀수다결과 › 소싱결과 › 소싱결과_최신.xlsx';
             const rcText = recheckText(res.recheck);   // (v5.18) 올리기 전 가격 다시 보기 결과
             if (rcText) text += '\n' + rcText;
+            if (prText) text += '\n' + prText;
             finish('ok', text);
         });
     });

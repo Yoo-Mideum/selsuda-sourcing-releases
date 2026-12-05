@@ -57,6 +57,7 @@ const CONFIG = {
     CHECK_BUY_LINK: true,         // 등록 후보의 매입처 페이지를 열어 판매중단 여부를 확인할지
     RECHECK_HOURS: 24,            // (v5.18) 엑셀을 만들 때, 본 지 이만큼 지난 '올릴 칸' 의 카탈로그는 다시 열어 값을 본다
     RECHECK_MAX: 40,              // (v5.18) 한 번 만들 때 다시 볼 카탈로그 수 상한 — 오래된 것부터, 나머지는 다음에
+    KEEP_DAYS: 7,                 // (v5.20 루크: 1주일) 마지막으로 본 지 이만큼 지난 결과는 「소싱결과/보관」 엑셀로 옮기고 목록에서 뺀다
     SAVE_FAIL_REPORT: true,       // 못 읽은 카탈로그의 진단 파일을 같이 저장할지
 
     // --- 리뷰 필터 (실제로 잘 팔리는 카탈로그만) ---
@@ -4497,6 +4498,109 @@ async function exportAll(opts) {
     return _exportRun;
 }
 
+// 매입 자체가 위험한 것(판매중단·제품불일치·화장품 비공식)은 뒤로 밀고 등록대기에서 뺀다
+function exportRisky(r) {
+    const bs = String(r.buyStatus || '');
+    return bs.indexOf('판매중단') >= 0 || bs.indexOf('불일치') >= 0 || bs.indexOf('공식몰 아님') >= 0;
+}
+// 정렬 순위 (2026-09-04 사용자 지정):
+//  ① 등록가능 + 신뢰도 높음   ② 등록가능 + 확인필요   ③ 등록가능 + 판매중단 의심
+//  ④ 새 수량 자리(낱개신규·빈수량신규 — v5.19부터 안 만듦)·낱개사입   ⑤ 그 외
+//  ⑥ 조금 남음   ⑦ PASS   ⑧ 낱개 전용/옵션 없음/읽기실패 등 나머지   ⑨ 자동등록에 이미 올린 칸
+function exportRankOf(r) {
+    if (r.alreadyReg) return 8;              // (v5.13) 자동등록에 이미 올린 칸 — 맨 아래, 등록대기·작업지시서에서 뺀다
+    const v = String((r.sellVerdict !== undefined ? r.sellVerdict : r.verdict) || '');
+    const sure = String(r.confidence || '').indexOf('높음') === 0;
+    if (v.indexOf('등록가능') === 0) {
+        if (exportRisky(r)) return 2;
+        return sure ? 0 : 1;
+    }
+    // 새 수량 자리(낱개신규·빈수량신규) — 등록가능 다음 자리.
+    //  참고할 최저가가 없는 값이라, 등록대기에는 상자를 켠 경우에만 들어간다.
+    if (v === '낱개신규' || v === '빈수량신규') return (exportRisky(r) || !sure) ? 4 : 3;
+    if (v.indexOf('낱개사입') === 0) return 3;   // 실제 매입가로 계산한 칸 — 작업지시서로만 간다 (csv 아님)
+    if (v.indexOf('조금') === 0) return 5;
+    if (v === 'PASS') return 6;
+    return 7;
+}
+
+// ── [오래된 결과 정리] (v5.20, 루크: 1주일) ──
+//  결과는 [기록 비우기] 전까지 쌓인다. 오래 쓰면 저장·엑셀이 느려지고,
+//  "이미 본 카탈로그" 로 남아 그 카탈로그를 다시 보지 않는다 (값이 바뀌었어도).
+//  마지막으로 본 지 KEEP_DAYS 가 지난 결과는 「소싱결과/보관」 엑셀로 옮기고 목록에서 뺀다.
+//  보관 파일을 못 만들면 아무것도 빼지 않는다 (잃지 않게).
+
+// 옛 결과의 수집시각 글자("12. 4. 오전 10:00" — 해가 없다) → ms. 미래가 되면 작년으로 본다.
+function parseScrapedAt(s, nowMs) {
+    const m = String(s || '').match(/^\s*(\d{1,2})\.\s*(\d{1,2})\.\s*(오전|오후)?\s*(\d{1,2}):(\d{2})/);
+    if (!m) return 0;
+    const mon = Number(m[1]) - 1, day = Number(m[2]);
+    if (mon < 0 || mon > 11 || day < 1 || day > 31) return 0;
+    let h = Number(m[4]);
+    if (m[3]) h = (h % 12) + (m[3] === '오후' ? 12 : 0);
+    const y = new Date(nowMs).getFullYear();
+    let t = new Date(y, mon, day, h, Number(m[5])).getTime();
+    if (t > nowMs + 86400000) t = new Date(y - 1, mon, day, h, Number(m[5])).getTime();
+    return t;
+}
+// 그 결과를 마지막으로 본 시각. 모르면 0.
+function resultSeenMs(r, nowMs) {
+    const ms = Math.max(Number(r && r.recheckedMs) || 0, Number(r && r.scrapedMs) || 0);
+    if (ms) return ms;
+    return parseScrapedAt(r && r.scrapedAt, nowMs) || Number(r && r.keepFromMs) || 0;
+}
+// 남길 것 / 옮길 것으로 나눈다. 언제 봤는지 모르는 결과는 지금부터 센다(keepFromMs 를 찍는다).
+function splitOldResults(results, nowMs, days) {
+    const keep = [], old = [];
+    let stamped = 0;
+    const limit = days * 86400000;
+    for (const r of (results || [])) {
+        if (!r) continue;
+        const seen = resultSeenMs(r, nowMs);
+        if (!seen) { r.keepFromMs = nowMs; stamped++; keep.push(r); continue; }
+        if (nowMs - seen >= limit) old.push(r); else keep.push(r);
+    }
+    return { keep, old, stamped };
+}
+let _pruneRun = null;
+async function pruneOldResults(nowMs) {
+    if (_pruneRun) return _pruneRun;
+    _pruneRun = pruneOldResultsInner(nowMs).finally(() => { _pruneRun = null; });
+    return _pruneRun;
+}
+async function pruneOldResultsInner(nowMs) {
+    const days = Number(CONFIG.KEEP_DAYS) || 0;
+    if (days <= 0 || !(S.results || []).length) return { moved: 0 };
+    const now = nowMs || Date.now();
+    const { old, stamped } = splitOldResults(S.results, now, days);
+    if (!old.length) {
+        if (stamped) await persist();
+        return { moved: 0 };
+    }
+    const oldSet = new Set(old);
+    let file = '';
+    try {
+        const money = await loadMoney();
+        const rows = expandSellRows(old, money.targetProfit).sort((a, b) =>
+            (exportRankOf(a) - exportRankOf(b)) || (sellProfitOf(b) - sellProfitOf(a)));
+        const d = new Date(now), p2 = (n) => String(n).padStart(2, '0');
+        file = '소싱결과/보관/소싱결과_보관_' + d.getFullYear() + p2(d.getMonth() + 1) + p2(d.getDate())
+            + '_' + p2(d.getHours()) + p2(d.getMinutes()) + '.xlsx';
+        const id = await saveWorkbook([{ name: '보관(' + days + '일 지남)', reg: true, data: rows, rankOf: exportRankOf }], file, false);
+        //  받기 시작만 하고 끊길 수도 있다 — 다 받아진 것을 본 뒤에만 뺀다 (안 되면 다음에 다시)
+        if (!(await waitDownloadDone(id, 60000))) throw new Error('보관 파일을 다 받지 못했습니다');
+    } catch (e) {
+        console.error('[오래된 결과 정리] 보관 파일 실패 — 빼지 않음:', e);
+        try { reportIssue('보관 파일 실패', String(e && e.message || e)); } catch (_) {}
+        return { moved: 0, error: String(e && e.message || e) };
+    }
+    //  파일을 만드는 사이 들어온 결과는 그대로 둔다 — 옮긴 것만 뺀다
+    S.results = S.results.filter(r => !oldSet.has(r));
+    await persist();
+    console.log('[오래된 결과 정리] ' + days + '일 지난 결과 ' + old.length + '개를 ' + file + ' 로 옮겼습니다');
+    return { moved: old.length, file: file };
+}
+
 // 다운로드가 실제로 끝날 때까지 기다린다 (최대 ms). 끝나면 true.
 function waitDownloadDone(id, ms) {
     return new Promise((resolve) => {
@@ -4528,6 +4632,11 @@ function waitDownloadDone(id, ms) {
 async function exportAllInner(opts) {
     if (!S.results.length) return { empty: true };
     const T0 = Date.now();
+
+    // (v5.20) 마지막으로 본 지 7일 지난 결과는 보관 엑셀로 옮긴다 — 다시 보기(아래)보다 먼저 해서 헛걸음을 안 한다
+    let pruned = null;
+    try { pruned = await pruneOldResults(); } catch (e) { console.error('[오래된 결과 정리] 오류:', e); }
+    if (!S.results.length) return { empty: true, pruned: pruned };
     const money = await loadMoney();
 
     // (v5.18) 올리기 전 가격 다시 보기 — 본 지 하루 지난 '올릴 칸' 의 카탈로그만 다시 열어 본다.
@@ -4541,38 +4650,13 @@ async function exportAllInner(opts) {
         }
     }
 
-    // 정렬 순위 (2026-09-04 사용자 지정):
-    //  ① 등록가능 + 신뢰도 높음
-    //  ② 등록가능 + 확인필요
-    //  ③ 등록가능 + 판매중단 의심 (신뢰도와 무관하게, 매입 자체가 위험하므로 뒤로)
-    //  ④ 새 수량 자리(낱개신규·빈수량신규) + 신뢰도 높음   ⑤ 그 외
-    //  ⑥ 조금 남음   ⑦ PASS   ⑧ 낱개 전용/옵션 없음/읽기실패 등 나머지
     const orderOf = new Map();
     for (const r of S.results) {
         if (!orderOf.has(r.searchKeyword)) orderOf.set(r.searchKeyword, orderOf.size);
     }
-
-    // 매입 자체가 위험한 것(판매중단·제품불일치·화장품 비공식)은 뒤로 밀고 등록대기에서 뺀다
-    const risky = (r) => {
-        const bs = String(r.buyStatus || '');
-        return bs.indexOf('판매중단') >= 0 || bs.indexOf('불일치') >= 0 || bs.indexOf('공식몰 아님') >= 0;
-    };
-    const rankOf = (r) => {
-        if (r.alreadyReg) return 8;              // (v5.13) 자동등록에 이미 올린 칸 — 맨 아래, 등록대기·작업지시서에서 뺀다
-        const v = String((r.sellVerdict !== undefined ? r.sellVerdict : r.verdict) || '');
-        const sure = String(r.confidence || '').indexOf('높음') === 0;
-        if (v.indexOf('등록가능') === 0) {
-            if (risky(r)) return 2;
-            return sure ? 0 : 1;
-        }
-        // 새 수량 자리(낱개신규·빈수량신규) — 등록가능 다음 자리.
-        //  참고할 최저가가 없는 값이라, 등록대기에는 상자를 켠 경우에만 들어간다.
-        if (v === '낱개신규' || v === '빈수량신규') return (risky(r) || !sure) ? 4 : 3;
-        if (v.indexOf('낱개사입') === 0) return 3;   // 실제 매입가로 계산한 칸 — 작업지시서로만 간다 (csv 아님)
-        if (v.indexOf('조금') === 0) return 5;
-        if (v === 'PASS') return 6;
-        return 7;
-    };
+    // 위험한 매입·정렬 순위는 보관 파일(v5.20)과 같이 쓰려고 밖으로 뺐다 — exportRisky / exportRankOf
+    const risky = exportRisky;
+    const rankOf = exportRankOf;
 
     // 상품마다 판매행으로 펼친다 (1개 기준 행 + 가능하면 메인수량 기준 행)
     const expanded = expandSellRows(S.results, money.targetProfit);
@@ -4699,7 +4783,7 @@ async function exportAllInner(opts) {
     //  이제 파일을 다 받은 뒤 뒤에서 보낸다.
     reportSourcingToSheet(sorted).catch(() => {});
 
-    return { ms: T3 - T0, regHits: rc.hits || 0, regPartial: !!rc.partial, notDone: !xlsxDone, recheck: recheck };
+    return { ms: T3 - T0, regHits: rc.hits || 0, regPartial: !!rc.partial, notDone: !xlsxDone, recheck: recheck, pruned: pruned };
 }
 
 // 작업지시서 본문. 엑셀·CSV 와 같은 숫자에서 나온다 (따로 계산하지 않는다).
@@ -5890,6 +5974,12 @@ async function workerLoop() {
             }
             S.haltedFor = '';
         }
+
+        // ----- (v5.20) 7일 지난 결과는 보관 엑셀로 — 그래야 그 카탈로그를 이번 판에서 다시 본다 -----
+        try {
+            const pr = await pruneOldResults();
+            if (pr && pr.moved) { S.note = '7일 지난 결과 ' + pr.moved + '개를 보관 파일로 옮겼어요'; broadcast(); }
+        } catch (e) { console.error('[오래된 결과 정리] 오류:', e); }
 
         // 이번 실행의 묶음 표시: "몇 차 꼬리인지 + 시작 시각"을 파일명에 넣어
         // 꼬리가 이어져도 순서가 헷갈리지 않게 한다 (이어서 재개하면 기존 표시 유지)
