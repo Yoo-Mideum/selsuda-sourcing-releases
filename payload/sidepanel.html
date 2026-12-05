@@ -325,12 +325,6 @@
         <span>🤖 완전 자동: 판이 끝나면 다음 사냥감을 알아서 이어감 (10개씩)</span>
       </label>
       <label style="display:flex; align-items:flex-start; gap:7px; margin-top:9px; font-size:12px; font-weight:700; color:var(--ink-soft); cursor:pointer;">
-        <input id="set-solocsv" type="checkbox" style="width:15px; height:15px; margin-top:1px;">
-        <span>🆕 빈 수량 칸도 등록대기(csv)에 담기<br>
-          <span style="font-weight:600; color:var(--ink-faint);">아무도 안 걸어 둔 수량 칸은 참고할 최저가가 없는 가격입니다. 작업지시서(json)에는 항상 들어가고, 이 상자는 예전 csv 에도 넣을지만 정합니다.</span>
-        </span>
-      </label>
-      <label style="display:flex; align-items:flex-start; gap:7px; margin-top:9px; font-size:12px; font-weight:700; color:var(--ink-soft); cursor:pointer;">
         <input id="set-forward" type="checkbox" checked style="width:15px; height:15px; margin-top:1px;">
         <span>🛍️ 낱개 사입(순방향)도 계산<br>
           <span style="font-weight:600; color:var(--ink-faint);">네이버 1개 최저가 판매처에서 「최대할인가 − 적립(구매·멤버십·현대카드)」로 1개를 사서 2~12개 칸에 파는 길입니다. 켜면 낱개 전용 카탈로그도 열어 보므로 시간이 더 걸립니다. 계산 결과는 엑셀(판정 「낱개사입·…」)과 작업지시서에 들어갑니다.</span>
@@ -377,10 +371,6 @@
           <div>
             <label class="field-label" for="set-autolimit">꼬리물기 상한(개)</label>
             <input id="set-autolimit" type="number" value="10" min="0" step="5">
-          </div>
-          <div>
-            <label class="field-label" for="set-slotrate">칸별 마진 비율(%)</label>
-            <input id="set-slotrate" type="number" value="15" min="1" max="100" step="1">
           </div>
           <div>
             <label class="field-label" for="set-reviewmin">2주 리뷰 기준(개)</label>

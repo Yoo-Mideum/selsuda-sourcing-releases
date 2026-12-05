@@ -1,19 +1,19 @@
 {
- "latest": "5.18",
- "note": "엑셀을 만들 때, 본 지 하루 지난 칸은 가격을 다시 봐서 손해 나는 칸을 뺍니다",
+ "latest": "5.19",
+ "note": "아무도 안 파는 새 수량 칸은 더 이상 만들지 않고, 엑셀에서 「전체」·키워드별 시트를 빼 가볍게 했습니다",
  "url": "https://github.com/Yoo-Mideum/selsuda-sourcing-releases/releases/latest",
  "patch": {
   "base": "https://raw.githubusercontent.com/Yoo-Mideum/selsuda-sourcing-releases/main/payload/",
   "files": [
    {
     "path": "manifest.json",
-    "sha256": "e21c4d82350baceb483591ea83f3b999d9ca6178bfe9dd4915c766464318b2c4",
+    "sha256": "1abd59565280ec99b6e194de21f236b9e4e194dcd169e690468c4bd126e6a84d",
     "size": 1175
    },
    {
     "path": "background.js",
-    "sha256": "42d5de1b6968db5a713cb68651ca3acf1bbd8e9ad27cdfc49793b91de978b326",
-    "size": 355420
+    "sha256": "ff66e8534ec0c612d4df8659d8efa990c7b4e434a01429e9252225a0535b1845",
+    "size": 357089
    },
    {
     "path": "config.js",
@@ -22,13 +22,13 @@
    },
    {
     "path": "sidepanel.html",
-    "sha256": "61aef9dbc44e993af382260ec03f048f051e770ecffb496d159e17025574782e",
-    "size": 21907
+    "sha256": "6b2d7f0594ebd9f62f1e7dc1a4942e281ff4a1a83ad468eaef05862c1a163bc0",
+    "size": 21073
    },
    {
     "path": "sidepanel.js",
-    "sha256": "36c1ffe108597ecc05a50e785a4763ad373624d1746f030d8d21b6313e105490",
-    "size": 41389
+    "sha256": "21d2502dc4d1b4e41b201fc06c367cd1a3bd422db94e9101ef9b819f9753d8bc",
+    "size": 41112
    },
    {
     "path": "xlsx.full.min.js",

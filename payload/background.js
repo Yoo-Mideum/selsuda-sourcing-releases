@@ -80,7 +80,7 @@ const CONFIG = {
     // --- 낱개 신규 (묶음만 팔고 "1개" 옵션이 아직 없는 카탈로그) ---
     //  제목 끝에 ", 1개" 를 붙여 등록하면 네이버가 1개 옵션을 새로 만들어 준다.
     //  참고할 1개 최저가가 없으니, 목표순이익이 그대로 남는 값을 우리가 정해서 올린다.
-    SOLO_NEW: true,               // 끄면 예전처럼 '1개 옵션 없음'으로만 두고 넘어간다
+    SOLO_NEW: false,              // (v5.19 루크: 새 수량 판매 폐기) 1개 옵션이 없으면 '1개 옵션 없음'으로만 둔다
     SOLO_NEW_MAX_RATIO: 2.0,      // 낱개 판매가 ÷ 개당원가. 이보다 크면 '확인필요'로 표시
     SOLO_NEW_HARD_RATIO: 3.0,     // 이보다 크면 담지 않는다 (낱개로 팔기엔 너무 비싸다)
 
@@ -89,7 +89,8 @@ const CONFIG = {
     //  1개로는 영원히 목표순이익을 못 넘지만, 몇 개를 묶으면 넘긴다.
     //      최소수량 n >= (택배비 + 목표순이익) / (개당시세 x (1-수수료율) - 개당원가)
     //  비어 있는 자리면 깎을 상대가 없어 판매가를 우리가 정한다 (낱개신규와 같은 생각).
-    GAP_QTY: true,                // 끄면 예전처럼 1개·메인수량만 본다
+    GAP_QTY: false,               // (v5.19 루크: 새 수량 판매 폐기) 빈 수량 자리는 제안하지 않는다
+    NEW_QTY_SLOTS: false,         // (v5.19 루크: 새 수량 판매 폐기) 아무도 없는 수량 칸(빈칸)은 만들지 않는다 — 남이 있는 칸(경쟁)만
     GAP_QTY_MAX: 12,              // 이보다 많이 묶는 제안은 하지 않는다 (사 가는 사람이 없다)
 
     // --- 수량 칸 전부 (그룹상품 등록용, v4.97) ---
@@ -205,6 +206,9 @@ function bumpCatStat(cat) {
     }
 }
 
+// (v5.19) 새 수량 칸(낱개신규·빈 수량·빈 칸) 중 하나라도 켜져 있나
+function newQtyOn() { return !!(CONFIG.SOLO_NEW || CONFIG.GAP_QTY || CONFIG.NEW_QTY_SLOTS); }
+
 // 건진 수가 많은 순으로 정렬해서 돌려준다
 function catStatList(minSeen) {
     const need = minSeen === undefined ? CATSTAT_MIN_SEEN : minSeen;
@@ -212,7 +216,7 @@ function catStatList(minSeen) {
     for (const key of Object.keys(S.catStat || {})) {
         const e = S.catStat[key];
         if (!e || e.seen < need) continue;
-        const hit = e.ok + e.solo;
+        const hit = e.ok + (newQtyOn() ? e.solo : 0);   // (v5.19) 새 수량 칸을 끄면 등록가능만 센다
         out.push({
             path: key,
             seen: e.seen, bundle: e.bundle, ok: e.ok, solo: e.solo, hit: hit,
@@ -233,8 +237,12 @@ function catStatList(minSeen) {
 // 엑셀 「카테고리 성적」 시트
 function catStatAoa() {
     const list = catStatList();
-    const aoa = [['카테고리', '방문', '묶음있음', '묶음비율(%)', '등록가능', '새수량자리', '건진수', '건진비율(%)']];
-    for (const r of list) aoa.push([r.path, r.seen, r.bundle, r.bundleRate, r.ok, r.solo, r.hit, r.hitRate]);
+    //  (v5.19) 새 수량 칸을 끄면 '새수량자리' 칸도 뺀다
+    const nq = newQtyOn();
+    const aoa = [nq ? ['카테고리', '방문', '묶음있음', '묶음비율(%)', '등록가능', '새수량자리', '건진수', '건진비율(%)']
+                    : ['카테고리', '방문', '묶음있음', '묶음비율(%)', '등록가능', '건진수', '건진비율(%)']];
+    for (const r of list) aoa.push(nq ? [r.path, r.seen, r.bundle, r.bundleRate, r.ok, r.solo, r.hit, r.hitRate]
+                                      : [r.path, r.seen, r.bundle, r.bundleRate, r.ok, r.hit, r.hitRate]);
     if (!list.length) {
         aoa.push(['아직 모인 게 없어요 — 같은 카테고리를 ' + CATSTAT_MIN_SEEN + '개 이상 봐야 나옵니다']);
     }
@@ -246,11 +254,11 @@ function topFinds(n) {
     const out = [];
     for (const r of (S.results || [])) {
         const v = String(r.verdict || '');
-        const solo = v === '낱개신규';
+        const solo = v === '낱개신규' && CONFIG.SOLO_NEW;   // (v5.19) 새 수량 칸은 안 판다 — 예전 결과도 안 보임
         const ok = v.indexOf('등록가능') === 0;
         // 빈 수량 자리가 더 많이 남으면 그쪽을 보여준다 (안 보여주면 있는 줄을 모른다)
         const gapN = Number(r.gapQty) || 0;
-        const gapWins = gapN > 1
+        const gapWins = gapN > 1 && CONFIG.GAP_QTY
             && Number(r.gapProfit) > Math.max(Number(solo ? r.soloProfit : r.profit) || -Infinity, -Infinity);
         if (!ok && !solo && !gapWins) continue;
         const useGap = gapWins;
@@ -769,7 +777,9 @@ function expandSellRows(data, targetProfit) {
         //  - 없으면 카드 제목 끝의 ", N개"를 ", 1개"로 바꿔서 쓴다
         //  - 낱개 신규(1개 옵션이 없던 카탈로그)는 제목에 ", 1개" 를 새로 붙이고
         //    우리가 정한 판매가·순이익을 쓴다 (v4.92)
-        const isSolo = !!r.soloNew;
+        const isSolo = !!r.soloNew && CONFIG.SOLO_NEW;
+        // (v5.19) 새 수량 칸을 없앴다 — 예전에 담아 둔 '낱개신규' 결과는 "1개 옵션 없음" 으로 보인다
+        const oldSolo = !!r.soloNew && !CONFIG.SOLO_NEW;
         const oneTitle = isSolo ? soloTitleOf(r.title)
             : ((r.linkQty === 1 && r.optionTitle) ? r.optionTitle
                 : String(r.title || '').replace(/,\s*\d{1,3}\s*개\s*$/, ', 1개'));
@@ -777,12 +787,12 @@ function expandSellRows(data, targetProfit) {
 
         out.push(Object.assign({}, r, {
             sellQty: 1,
-            sellPrice: isSolo ? r.soloPrice : r.basePrice,
-            sellProfit: isSolo ? r.soloProfit : r.profit,
+            sellPrice: isSolo ? r.soloPrice : (oldSolo ? '' : r.basePrice),
+            sellProfit: isSolo ? r.soloProfit : (oldSolo ? '' : r.profit),
             sellCostRate: isSolo
                 ? (r.unitCost > 0 ? Math.round((r.soloProfit / r.unitCost) * 1000) / 10 : '')
-                : r.costRate,
-            sellVerdict: r.verdict,
+                : (oldSolo ? '' : r.costRate),
+            sellVerdict: oldSolo ? '1개 옵션 없음' : r.verdict,
             sellTitle: oneTitle,
             sellCatalogUrl: oneUrl
         }));
@@ -794,6 +804,7 @@ function expandSellRows(data, targetProfit) {
         //  주소는 칸마다 다르다 — 남이 있는 칸(경쟁)은 그 수량을 눌렀을 때의 주소, 빈 칸은 대표 주소. (v5.0)
         for (const s of (r.slots || [])) {
             if (!(s.qty > 1)) continue;
+            if (s.basis !== '경쟁' && !CONFIG.NEW_QTY_SLOTS) continue;   // (v5.19) 빈 칸은 안 판다 — 예전 결과에 남은 것도 뺀다
             const isMain = (s.basis === '경쟁' && Number(r.mainQty) === s.qty);
             out.push(Object.assign({}, r, {
                 sellQty: s.qty,
@@ -810,6 +821,7 @@ function expandSellRows(data, targetProfit) {
         // [낱개 사입(순방향)] 네이버 1개 최저가를 실제 매입가로 사서 파는 칸. (v4.98)
         //  매입 칸(수량·총액·개당원가·주소·판매처)을 그 길로 바꿔 적는다 — 엑셀에서 "어디서 얼마에 사는지" 가 바로 보이게.
         for (const s of (r.fwdSlots || [])) {
+            if (s.basis !== '경쟁' && !CONFIG.NEW_QTY_SLOTS) continue;   // (v5.19) 빈 칸은 안 판다
             out.push(Object.assign({}, r, {
                 sellQty: s.qty,
                 sellPrice: s.price,
@@ -879,7 +891,7 @@ async function loadMoney() {
         targetProfit: Number(m.targetProfit) || 1000,
         autoLimit: S.noTail ? 0 : ((isNaN(al) || al < 0) ? 10 : al),   // 실행지시 파일이 꼬리물기를 끈 판이면 0
         autoHunt: !!m.autoHunt,           // 완전 자동: 판이 끝나면 다음 사냥감을 알아서 이어감
-        soloNewToCsv: !!m.soloNewToCsv,   // 낱개 신규도 등록대기(자동등록)에 담을지 — 기본 꺼짐
+        soloNewToCsv: false,              // (v5.19) 새 수량 칸 폐기 — 설정 상자도 없앴다
         forwardBuy: m.forwardBuy === undefined ? CONFIG.FORWARD_BUY : !!m.forwardBuy,   // 낱개 사입(순방향) 계산할지
         slotRate: Number(m.slotRate) || CONFIG.SLOT_PROFIT_RATE,      // 칸별 목표순이익 비율(%)
         reviewMin: Number(m.reviewMin) || CONFIG.REVIEW_MIN_COUNT     // 2주 리뷰 기준 (구간에서 고른 값)
@@ -3101,6 +3113,7 @@ function planSlots(unitCost, money, clean, fromQty, capBySolo) {
             basis = '경쟁'; ref = priceOf[n];
             if (profitAt(price, n) < CONFIG.SLOT_PROFIT_MIN) continue;
         } else {
+            if (!CONFIG.NEW_QTY_SLOTS) continue;           // (v5.19) 새 수량 칸 폐기 — 아무도 없는 칸은 안 만든다
             price = Math.ceil((target + unitCost * n + ship) / denom);
             basis = '빈칸';
             if (capBySolo && solo > 0 && n > 1) {
@@ -3614,12 +3627,12 @@ const REG_MONEY_COLS = [3, 4, 9, 10];      // 판매가, 마진, 매입총액, �
 // 제목 줄 메모 — 칸에 마우스를 대면 보인다. "이 칸이 뭔지" 만 적는다.
 const REG_NOTES = {
     0: '올릴 상품명(끝의 ", N개" 가 수량 칸을 정합니다).\nA·B·C·D 네 칸(카탈로그명·주소·수량·판매가)을 한꺼번에 긁어 자동등록 「리스트업」 표의 첫 칸(제목)에 붙여넣으면 칸마다 들어갑니다. 자동등록 표도 같은 차례입니다.',
-    1: '카탈로그 주소. 남이 있는 칸은 그 수량을 눌렀을 때의 주소, 새로 만드는 칸은 대표 주소입니다.',
+    1: '카탈로그 주소. 그 수량을 눌렀을 때의 주소입니다.',
     2: '몇 개짜리로 올릴지(판매 수량). 1 = 낱개.',
-    3: '올릴 판매가.\n파랑(남이 있는 칸) = 남의 값 − 10원.\n녹색(빈 칸) = 목표 순이익이 그대로 남는 값. 목표 순이익 = 개당원가 × 수량 × 15%(설정), 최소 1,000원 · 최대 10,000원.\n더 큰 묶음보다 비싸지는 칸은 뺐습니다.',
+    3: '올릴 판매가 = 그 수량 칸에서 남이 파는 값 − 10원.\n최소 순이익(1,000원)이 안 남는 칸은 뺐습니다.',
     4: '1건 팔았을 때 남는 돈 = 판매가 − 수수료 − 개당원가×수량 − 택배비.',
     5: '마진 ÷ (개당원가 × 수량). 원가 대비 몇 % 남는지.',
-    6: '파랑 = 등록가능(남이 있는 칸). 녹색 = 신규(아무도 없는 칸). 노랑 = 확인 필요. 빨강 = PASS·역마진. 회색 = 이미 올린 것.\n자동등록 프로그램이 켜져 있으면, 이미 올린 칸은 맨 아래 「이미 올린 것」 으로 빠집니다.',
+    6: '파랑 = 등록가능. 노랑 = 확인 필요. 빨강 = PASS·역마진. 회색 = 이미 올린 것.\n자동등록 프로그램이 켜져 있으면, 이미 올린 칸은 맨 아래 「이미 올린 것」 으로 빠집니다.',
     7: '그 칸의 가격을 어떻게 정했는지.',
     8: '매입처에서 한 번에 사는 묶음 수량.',
     9: '그 묶음 값(배송비 포함).',
@@ -4582,21 +4595,13 @@ async function exportAllInner(opts) {
     });
 
     // 파일 1개 안에 [전체] 시트 + 키워드별 시트를 넣는다 (키워드 시트도 같은 순위로)
-    const kwOrder = [...orderOf.keys()];
     // 「등록용」 이 맨 앞 (v5.5, 루크): 자동등록에 붙여넣는 주소·수량·판매가가 B·C·D 에 모여 있고 색으로 구분된다.
-    const sheets = [{ name: '등록용', reg: true, data: sorted, rankOf: rankOf }, { name: '전체', data: sorted }];
+    //  (v5.19, 루크: 엑셀 가볍게) 「전체」·키워드별 시트는 「등록용」 과 같은 줄을 또 담은 것이라 뺐다.
+    //   키워드는 「등록용」 의 '검색키워드' 칸으로 거르면 된다.
+    const sheets = [{ name: '등록용', reg: true, data: sorted, rankOf: rankOf }];
     // 두 길을 시트로 나눈다 (루크 요청 2026-11-02): 묶음 사입(역방향) / 낱개 사입(순방향). 전체 시트에도 "사입길" 열로 표시된다.
     sheets.push({ name: '묶음사입(역방향)', data: sorted.filter(r => !isFwdRow(r)) });
     sheets.push({ name: '낱개사입(순방향)', data: sorted.filter(r => isFwdRow(r)) });
-    for (const kw of kwOrder) {
-        const rows = expanded.filter(r => r.searchKeyword === kw)
-            .sort((a, b) => {
-                const ra = rankOf(a), rb = rankOf(b);
-                if (ra !== rb) return ra - rb;
-                return sellProfitOf(b) - sellProfitOf(a);
-            });
-        sheets.push({ name: kw, data: rows });
-    }
 
     // [카테고리 성적] 어느 카테고리에서 실제로 건졌는지 — 다음에 어디를 팔지 고르는 근거 (v4.93)
     sheets.push({
@@ -4732,12 +4737,17 @@ function buildWorkOrder(results, money, risky, regKeys) {
             const slots = [];
             // 1개 칸: 남이 있으면 기존 계산(basePrice), 없으면 낱개신규. 최소 순이익 미만이면 안 올린다.
             // 주소: 남이 있는 칸은 그 수량을 눌렀을 때의 주소, 빈 칸은 대표 주소 (v5.0)
-            if (r.soloNew && Number(r.soloProfit) >= MIN) {
+            //  (v5.19) 빈 칸(근거 '빈칸')은 더 이상 안 판다 — 예전에 담아 둔 결과에 있어도 지시서에 넣지 않는다
+            const keepSlot = (s) => s.basis === '경쟁' || CONFIG.NEW_QTY_SLOTS;
+            if (r.soloNew && !CONFIG.SOLO_NEW) {
+                // 1개 옵션이 없던 카탈로그 — 1개 칸은 비워 둔다
+            } else if (r.soloNew && Number(r.soloProfit) >= MIN) {
                 slots.push({ 수량: 1, 제목: soloTitleOf(r.title), 판매가: r.soloPrice, 순이익: r.soloProfit, 근거: '빈칸', 경쟁가: '', 주소: r.catalogUrl || '' });
             } else if (String(r.verdict) === '등록가능' && Number(r.profit) >= MIN) {
                 slots.push({ 수량: 1, 제목: oneTitleOf(r), 판매가: r.basePrice, 순이익: r.profit, 근거: '경쟁', 경쟁가: r.basePrice + 10, 주소: qtyUrlOf(r, 1) });
             }
             for (const s of (r.slots || [])) {
+                if (!keepSlot(s)) continue;
                 const isMain = (s.basis === '경쟁' && Number(r.mainQty) === s.qty);
                 slots.push({ 수량: s.qty, 제목: isMain ? (r.title || '') : qtyTitleOf(r.title, s.qty),
                              판매가: s.price, 순이익: s.profit, 근거: s.basis, 경쟁가: s.ref || '',
@@ -4751,7 +4761,7 @@ function buildWorkOrder(results, money, risky, regKeys) {
         }
 
         // ── 낱개 사입(순방향): 네이버 1개 최저가를 실제 매입가로 사서 칸에 판다 (규격 1.1) ──
-        const f = r.fwdSlots || [];
+        const f = (r.fwdSlots || []).filter(s => s.basis === '경쟁' || CONFIG.NEW_QTY_SLOTS);   // (v5.19) 빈 칸 뺌
         if (f.length && !r.notOfficial && !r.fwdStatus) {
             const slots2 = notDone(f.map(s => ({
                 수량: s.qty, 제목: s.qty === 1 ? oneTitleOf(r) : qtyTitleOf(r.title, s.qty),
