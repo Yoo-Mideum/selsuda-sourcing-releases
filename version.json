@@ -1,19 +1,19 @@
 {
- "latest": "5.17",
- "note": "다른 수강생이 이미 확인한 카탈로그(리뷰 부족·수량옵션 없음)는 다시 열지 않아 검색이 빨라집니다",
+ "latest": "5.18",
+ "note": "엑셀을 만들 때, 본 지 하루 지난 칸은 가격을 다시 봐서 손해 나는 칸을 뺍니다",
  "url": "https://github.com/Yoo-Mideum/selsuda-sourcing-releases/releases/latest",
  "patch": {
   "base": "https://raw.githubusercontent.com/Yoo-Mideum/selsuda-sourcing-releases/main/payload/",
   "files": [
    {
     "path": "manifest.json",
-    "sha256": "d575e10508d6940a0af052d0970c1b36d217931304fbc4300d148b8136f08b4e",
+    "sha256": "e21c4d82350baceb483591ea83f3b999d9ca6178bfe9dd4915c766464318b2c4",
     "size": 1175
    },
    {
     "path": "background.js",
-    "sha256": "00f9ebee1dbf8e98a28cae977cd2e81e1acd363faf93b5960fadd77eeefbd7be",
-    "size": 340494
+    "sha256": "42d5de1b6968db5a713cb68651ca3acf1bbd8e9ad27cdfc49793b91de978b326",
+    "size": 355420
    },
    {
     "path": "config.js",
@@ -27,8 +27,8 @@
    },
    {
     "path": "sidepanel.js",
-    "sha256": "bb88833030555a01b81fa7025ffb2c4e8000e6bd01ff35622c0ce7d472c4d32a",
-    "size": 39413
+    "sha256": "36c1ffe108597ecc05a50e785a4763ad373624d1746f030d8d21b6313e105490",
+    "size": 41389
    },
    {
     "path": "xlsx.full.min.js",

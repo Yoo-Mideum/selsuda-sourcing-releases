@@ -350,8 +350,22 @@ function bindMainEvents() {
         btn.disabled = true;
         btn.innerText = '⏳ 만드는 중...';
         const t0 = Date.now();
+        let quietSince = Date.now();   // (v5.18) 가격을 다시 보는 동안은 오래 걸려도 된다 — 소식이 끊긴 지 3분이면 풀어준다
         const tick = () => {
             const sec = Math.round((Date.now() - t0) / 1000);
+            const cur = _lastState && _lastState.current;
+            if (cur && cur.recheck) {
+                quietSince = Date.now();
+                setMsg('csv-msg', 'info', '🔁 엑셀을 만들기 전에, 본 지 하루 지난 칸의 가격을 다시 보고 있어요 ('
+                    + (cur.catalogIndex || 0) + ' / ' + (cur.catalogTotal || 0) + ')'
+                    + '\n값이 바뀐 칸은 고치고, 순이익이 모자라거나 품절이면 「등록용」 위쪽에서 빼요. 그만 보려면 [⏹ 중지].');
+                return;
+            }
+            //  소식 없이 3분이 지나면 버튼을 풀어준다 (파일은 뒤에서 마저 받아질 수 있다)
+            if (Date.now() - quietSince > 180000) {
+                finish('err', '⚠️ 3분이 지나도 끝나지 않았어요. 다운로드 › 셀수다결과 › 소싱결과 폴더를 확인해 보시고, 없으면 한 번 더 눌러 주세요.');
+                return;
+            }
             setMsg('csv-msg', 'info', '⏳ 엑셀을 만들고 있어요. 잠시만 기다려주세요... (' + sec + '초)'
                 + (sec >= 20 ? '\n상품이 많거나 자동등록에 "이미 올린 상품" 을 물어보는 중이라 조금 걸려요.' : ''));
         };
@@ -362,15 +376,11 @@ function bindMainEvents() {
             if (finished) return;
             finished = true;
             clearInterval(timer);
-            clearTimeout(guard);
             csvBusy = false;
             btn.innerText = '💾 엑셀 저장';
             btn.disabled = false;
             setMsg('csv-msg', kind, text);
         };
-        //  3분이 지나도 답이 없으면 버튼을 풀어준다 (파일은 뒤에서 마저 받아질 수 있다)
-        const guard = setTimeout(() => finish('err',
-            '⚠️ 3분이 지나도 끝나지 않았어요. 다운로드 › 셀수다결과 › 소싱결과 폴더를 확인해 보시고, 없으면 한 번 더 눌러 주세요.'), 180000);
         chrome.runtime.sendMessage({ action: 'v2:exportCsv' }, (res) => {
             if (chrome.runtime.lastError) {
                 finish('err', '⚠️ 엑셀을 만들다 연결이 끊겼어요. 한 번 더 눌러 주세요.');
@@ -383,6 +393,8 @@ function bindMainEvents() {
             if (res.regHits) text += '\n이미 올린 ' + res.regHits + '칸은 「등록용」 맨 아래로 뺐어요.';
             if (res.regPartial) text += '\n(자동등록 확인이 오래 걸려 일부 칸은 확인하지 못했어요. 한 번 더 누르면 나머지를 확인해요.)';
             if (res.notDone) text = '✅ 엑셀을 만들었어요 (' + sec + '초). 크롬 아래쪽·오른쪽 위 다운로드 표시를 확인해 주세요.\n다운로드 › 셀수다결과 › 소싱결과 › 소싱결과_최신.xlsx';
+            const rcText = recheckText(res.recheck);   // (v5.18) 올리기 전 가격 다시 보기 결과
+            if (rcText) text += '\n' + rcText;
             finish('ok', text);
         });
     });
@@ -472,7 +484,28 @@ function refreshNaver() {
 // ------------------------------------------------------------
 // 상태 그리기
 // ------------------------------------------------------------
+let _lastState = null;   // (v5.18) 엑셀 저장 버튼이 '가격 다시 보는 중' 을 보여주려고 기억해 둔다
+
+// (v5.18) 올리기 전 가격 다시 보기 결과 한 줄
+function recheckText(rc) {
+    if (!rc || !(rc.picked || rc.left)) return '';
+    const parts = [];
+    if (rc.checked) {
+        parts.push('🔁 하루 지난 카탈로그 ' + rc.checked + '개의 가격을 다시 봤어요');
+        const d = [];
+        if (rc.same) d.push('그대로 ' + rc.same);
+        if (rc.changed) d.push('값 바뀜 ' + rc.changed);
+        if (rc.dropped) d.push('순이익 모자람·품절로 뺌 ' + rc.dropped);
+        if (rc.failed) d.push('다시 못 읽어 노랑(확인 필요)으로 ' + rc.failed);
+        if (d.length) parts.push('   ' + d.join(' · '));
+    }
+    if (rc.blocked) parts.push('⚠️ 네이버가 잠시 막아서 다시 보기를 멈췄어요.');
+    if (rc.left) parts.push('아직 못 본 오래된 카탈로그 ' + rc.left + '개는 다음에 엑셀을 만들 때 봐요.');
+    return parts.join('\n');
+}
+
 function renderState(s) {
+    _lastState = s;
     // 현재 추적 중
     if (s.running) {
         $('now-running').hidden = false;

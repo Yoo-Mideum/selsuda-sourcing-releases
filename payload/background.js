@@ -55,6 +55,8 @@ const CONFIG = {
 
     OPTION_READ_TRIES: 3,         // 옵션을 못 읽으면 펼치고 기다렸다 몇 번까지 다시 볼지
     CHECK_BUY_LINK: true,         // 등록 후보의 매입처 페이지를 열어 판매중단 여부를 확인할지
+    RECHECK_HOURS: 24,            // (v5.18) 엑셀을 만들 때, 본 지 이만큼 지난 '올릴 칸' 의 카탈로그는 다시 열어 값을 본다
+    RECHECK_MAX: 40,              // (v5.18) 한 번 만들 때 다시 볼 카탈로그 수 상한 — 오래된 것부터, 나머지는 다음에
     SAVE_FAIL_REPORT: true,       // 못 읽은 카탈로그의 진단 파일을 같이 저장할지
 
     // --- 리뷰 필터 (실제로 잘 팔리는 카탈로그만) ---
@@ -424,7 +426,7 @@ async function persist() {
         await chrome.storage.local.set({
             v2queue: { queue: S.queue, done: S.done, pending: S.pending, autoAdded: S.autoAdded, deepAdded: S.deepAdded, nextTargets: S.nextTargets, runStamp: S.runStamp, runRound: S.runRound, runHits: S.runHits, runActiveMs: S.runActiveMs, skipN: S.skipN, catStat: S.catStat,
                        // (v5.4) 다시 켜질 때 "하던 작업부터" 이어가기 위한 것들
-                       current: S.current ? String(S.current.keyword || '') : '',   // 하고 있던 키워드 (죽으면 대기줄 맨 앞으로 되돌린다)
+                       current: (S.current && !S.current.recheck) ? String(S.current.keyword || '') : '',   // 하고 있던 키워드 (죽으면 대기줄 맨 앞으로 되돌린다)
                        workerTabId: S.workerTabId || null,                           // 작업 창 — 같은 창을 다시 쓴다 (2개 뜨는 것 방지)
                        userStopped: !!S.userStopped,                                 // 사람이 [중지]를 눌러 멈춘 판은 저절로 되살리지 않는다
                        haltedFor: S.haltedFor || '', haltAt: _haltAt || 0 },        // 로그인·회원 멈춤은 5분 간격 규칙을 다시 켜져도 지킨다
@@ -608,6 +610,12 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             sendResponse({ ok: false });
             return true;
         }
+        if (_recheckManual) {   // (v5.18) 엑셀 만들기 전 가격을 다시 보는 중 — 끝나면 시작
+            S.lastError = '엑셀을 만들기 전에 가격을 다시 보는 중이에요. 끝나면 [▶ 시작]을 눌러 주세요. (바로 하려면 [⏹ 중지])';
+            broadcast();
+            sendResponse({ ok: false });
+            return true;
+        }
         S.haltedFor = '';      // 사람이 [시작]을 눌렀다 — 멈춤 상태를 풀고 바로 본다
         ensureWorker(true);
         sendResponse({ ok: true });
@@ -681,7 +689,8 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         return true;
     }
     if (request.action === 'v2:exportCsv') {
-        exportAll().then((r) => sendResponse(Object.assign({ ok: true }, r || {})))
+        //  (v5.18) 검색이 안 도는 때만 오래된 칸의 가격을 다시 본다 (도는 중이면 판이 끝날 때 본다)
+        exportAll({ recheck: (S.running || _loopAlive) ? '' : 'manual' }).then((r) => sendResponse(Object.assign({ ok: true }, r || {})))
                    .catch(e => sendResponse({ ok: false, error: String(e) }));
         return true;
     }
@@ -4233,9 +4242,245 @@ async function markAlreadyRegistered(rows, wanted) {
 //  두 번 누르면, 같은 2MB 엑셀을 두 벌 동시에 만들어 서로 느려지고 같은 파일을 두 번 덮어썼다.
 //  → 만드는 중이면 그 작업이 끝나기를 같이 기다린다.
 let _exportRun = null;
-async function exportAll() {
+// ============================================================
+// [올리기 전 가격 다시 보기] (v5.18, 루크 선택: 엑셀 만들 때 자동 · 하루 지난 것)
+//  결과는 [기록 비우기] 전까지 쌓인다 — 한 달 묵은 칸도 그대로 등록대기·등록용에 들어갔다.
+//  그사이 매입처 값이 오르거나 남의 값이 내리거나 품절되면 역마진으로 올라간다.
+//  그래서 엑셀을 만들 때, 본 지 RECHECK_HOURS 가 지난 '올릴 칸' 의 카탈로그만 다시 열어
+//  수량 옵션을 읽고 같은 계산(computeMargin)을 다시 한다. 판정·순위는 그 결과로 저절로 바뀐다.
+//   · 다시 못 읽은 카탈로그 → 신뢰도를 '확인필요' 로 내린다 → 등록대기·작업지시서에서 빠지고 노랑으로.
+//   · 낱개 사입(순방향) 칸은 공식몰 값이라 여기서 다시 보지 않는다.
+//   · 차단 화면이면 거기서 멈춘다(남은 것은 다음 저장 때).
+// ============================================================
+//  @recheck-pure-start
+function recheckLastSeen(cat) {
+    return Math.max(Number(cat && cat.recheckedMs) || 0, Number(cat && cat.scrapedMs) || 0);
+}
+// 이 카탈로그에서 '올릴 칸' (등록가능·새 수량 자리, 낱개 사입 제외) 행들
+function recheckCandRows(cat, targetProfit) {
+    return expandSellRows([cat], targetProfit).filter(r => {
+        const v = String(r.sellVerdict || '');
+        if (v.indexOf('낱개사입') === 0) return false;
+        return v.indexOf('등록가능') === 0 || v === '낱개신규' || v === '빈수량신규';
+    });
+}
+// 다시 볼 카탈로그 — 오래된 것부터, 상한까지. regKeys = 이미 자동등록에 올린 칸의 키(있으면 그 칸은 셈에서 뺀다)
+function recheckPick(results, targetProfit, nowMs, regKeys) {
+    const limit = (Number(CONFIG.RECHECK_HOURS) || 24) * 3600000;
+    const stale = [];
+    for (const cat of results || []) {
+        if (!cat || !cat.catalogUrl || cat.collectStatus !== '성공') continue;
+        if (nowMs - recheckLastSeen(cat) < limit) continue;
+        const rows = recheckCandRows(cat, targetProfit)
+            .filter(r => !(regKeys && regKeys.has(regKeyOfRow(r))));
+        if (rows.length) stale.push(cat);
+    }
+    stale.sort((a, b) => recheckLastSeen(a) - recheckLastSeen(b));
+    const max = Math.max(0, Number(CONFIG.RECHECK_MAX) || 0);
+    return { pick: stale.slice(0, max), left: Math.max(0, stale.length - max) };
+}
+// 다시 보기 전·후의 '칸' 을 맞대어 한 줄로 — 엑셀 수집시각 칸에 붙는다
+function recheckSnap(cat, targetProfit) {
+    const m = {};
+    for (const r of expandSellRows([cat], targetProfit)) {
+        if (String(r.sellVerdict || '').indexOf('낱개사입') === 0) continue;
+        m[r.sellQty] = { price: Number(r.sellPrice) || 0, profit: Number(r.sellProfit) || 0, v: String(r.sellVerdict || '') };
+    }
+    return m;
+}
+function recheckDiff(before, after, targetProfit) {
+    const isGo = (x) => !!x && (x.v.indexOf('등록가능') === 0 || x.v === '낱개신규' || x.v === '빈수량신규')
+        && x.profit >= targetProfit;
+    let dropped = 0, changed = 0, gone = 0;
+    const parts = [];
+    for (const q of Object.keys(before).map(Number).sort((a, b) => a - b)) {
+        const b = before[q], a = after[q];
+        if (!isGo(b)) continue;                         // 원래 올릴 칸이 아니었던 것은 셈하지 않는다
+        if (!isGo(a)) {
+            dropped++;
+            if (!a) gone++;
+            if (parts.length < 2) parts.push(q + '개 ' + (a ? ('순이익 ' + b.profit.toLocaleString() + '→' + a.profit.toLocaleString() + '원') : '칸 없어짐'));
+            continue;
+        }
+        if (a.price !== b.price || a.profit !== b.profit) {
+            changed++;
+            if (parts.length < 2) parts.push(q + '개 ' + b.price.toLocaleString() + '→' + a.price.toLocaleString() + '원');
+        }
+    }
+    const kind = dropped ? 'dropped' : (changed ? 'changed' : 'same');
+    let note = '';
+    if (dropped) note = '빠짐 ' + dropped + '칸: ' + parts.join(', ');
+    else if (changed) note = '값 바뀜: ' + parts.join(', ');
+    return { kind, dropped, changed, gone, note };
+}
+//  @recheck-pure-end
+
+let _recheckManual = false;   // [💾 엑셀 저장] 으로 시작한 다시 보기가 도는 중 (그동안 [▶ 시작] 을 막는다)
+
+// 카탈로그 하나를 다시 연다. 돌려주는 값: same / changed / dropped / fail / blocked / stop
+async function recheckCatalog(tabId, cat, money) {
+    const target = money.targetProfit;
+    const before = recheckSnap(cat, target);
+    const stamp = () => new Date().toLocaleString('ko-KR', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+    const failAs = (why) => {
+        //  다시 못 읽었으면 믿지 않는다 — 신뢰도를 내려 등록대기·작업지시서에서 빼고 노랑으로 보이게.
+        cat.confidence = '확인필요(가격 다시 못 봄)';
+        cat.recheckedMs = Date.now();
+        cat.recheckNote = '다시 못 봄: ' + why;
+        cat.scrapedAt = String(cat.scrapedAt || '').replace(/\s*\(다시.*$/, '') + ' (다시 못 봄 ' + stamp() + ')';
+        try { reportIssue('가격 다시 보기 실패', why, cat.catalogUrl); } catch (_) {}
+    };
+
+    const marker = (cat.catalogUrl.match(/\/catalog\/(\d+)/) || [])[1] || null;
+    let blocked = null;
+    for (let t = 0; t < 2; t++) {
+        await chrome.tabs.update(tabId, { url: cat.catalogUrl });
+        const loaded = await waitForLoad(tabId, marker);
+        if (S.stopRequested) return 'stop';
+        if (!loaded) { failAs('페이지가 안 열림'); return 'fail'; }
+        const bk = await isBlockedTab(tabId);
+        if (!bk.blocked) { blocked = null; blockRested(); break; }
+        blocked = bk;
+        if (t === 0) {
+            const ok = await blockPause(tabId, '가격 다시 보기', bk);
+            if (!ok) return 'stop';
+        }
+    }
+    if (blocked) { try { bumpQuality('blocked'); } catch (_) {} return 'blocked'; }   // 이 카탈로그는 건드리지 않는다
+
+    await updateModal(tabId, {
+        keyword: '올리기 전 가격 다시 보기', big: '🔁',
+        phase: '하루 지난 칸의 값을 다시 보는 중',
+        sub: String(cat.title || '').slice(0, 34)
+    });
+    await chrome.scripting.executeScript({
+        target: { tabId: tabId }, func: humanScroll,
+        args: [CONFIG.READ_PAUSE_MIN, CONFIG.READ_PAUSE_MAX]
+    });
+    const out = await chrome.scripting.executeScript({
+        target: { tabId: tabId }, func: scrapeQuantityOptions, args: [CONFIG.OPTION_READ_TRIES]
+    });
+    const result = (out && out[0] && out[0].result) || null;
+    if (!(result && result.options && result.options.length)) {
+        failAs(result && result.reason === 'no-qty-text' ? '수량 옵션이 없어짐' : '수량 옵션을 못 읽음');
+        try { bumpQuality('readFail'); } catch (_) {}
+        return 'fail';
+    }
+
+    const oldBest = Number(cat.bestQty) || 0;
+    cat.options = result.options;
+    cat.optionGroup = result.groupName;
+    computeMargin(cat, money);
+
+    //  싸게 사는 묶음이 바뀌었으면 그 묶음의 주소·판매처를 다시 받는다 (여기서 사서 보낸다)
+    if (cat.bestQty && Number(cat.bestQty) !== oldBest) {
+        try {
+            const b = await chrome.scripting.executeScript({
+                target: { tabId: tabId }, func: clickQtyAndInspect, args: [cat.bestQty, 0]
+            });
+            const gotB = b && b[0] && b[0].result;
+            if (gotB && gotB.url) { cat.buyUrl = gotB.url; cat.qtyUrls = Object.assign({}, cat.qtyUrls || {}, { [Number(cat.bestQty)]: gotB.url }); }
+            if (gotB && gotB.sellerName) cat.buySeller = gotB.sellerName;
+            if (gotB && gotB.buyLink) cat.buyLinkHref = gotB.buyLink;
+        } catch (e) { console.debug('[가격 다시 보기] 매입 주소 실패:', e.message); }
+    }
+
+    //  아직 올릴 만하면 매입처가 지금도 파는지 본다 (품절·판매중단).
+    //  제품 불일치·공식몰 아님 표시는 시간이 지나도 안 바뀌므로 건드리지 않는다.
+    const stillGo = recheckCandRows(cat, target).some(r => Number(r.sellProfit) >= target);
+    const bs0 = String(cat.buyStatus || '');
+    if (CONFIG.CHECK_BUY_LINK && stillGo && cat.buyLinkHref && (!bs0 || bs0.indexOf('판매중단') === 0)) {
+        try {
+            await restSleep(rand(800, 1500));
+            await chrome.tabs.update(tabId, { url: cat.buyLinkHref });
+            await waitForLoad(tabId, null, 15);
+            await restSleep(rand(1500, 2500));
+            const bk = await isBlockedTab(tabId);
+            if (!bk.blocked) {
+                const sc = await chrome.scripting.executeScript({ target: { tabId: tabId }, func: checkSellableOnPage });
+                const r0 = sc && sc[0] && sc[0].result;
+                if (r0 && !r0.notice) cat.buyStatus = (r0.sellable === false) ? '판매중단 의심⚠️(' + (r0.hit || '') + ')' : '';
+            }
+        } catch (e) { console.debug('[가격 다시 보기] 매입처 확인 실패:', e.message); }
+    }
+
+    selfCheckRow(cat, money);   // 계산이 앞뒤가 맞는지 다시 검산 (틀리면 신뢰도가 내려간다)
+    const d = recheckDiff(before, recheckSnap(cat, target), target);
+    const soldOut = String(cat.buyStatus || '').indexOf('판매중단') === 0 && bs0.indexOf('판매중단') !== 0;
+    cat.recheckedMs = Date.now();
+    cat.scrapedMs = cat.recheckedMs;
+    cat.recheckNote = soldOut ? ('매입처 ' + cat.buyStatus + (d.note ? ' · ' + d.note : '')) : d.note;
+    cat.scrapedAt = stamp() + ' (다시 봄' + (cat.recheckNote ? ': ' + cat.recheckNote : '') + ')';
+    try { bumpQuality('visited'); } catch (_) {}
+    return soldOut ? 'dropped' : d.kind;
+}
+
+// 엑셀을 만들기 전에 — mode: 'run'(판이 끝날 때, 이미 작업 창이 있다) / 'manual'([💾 엑셀 저장])
+async function recheckBeforeExport(money, mode) {
+    const stat = { picked: 0, checked: 0, same: 0, changed: 0, dropped: 0, failed: 0, left: 0, stopped: false, blocked: false };
+    if (mode === 'manual' && (S.running || _loopAlive)) return null;
+    const nowMs = Date.now();
+    //  이미 자동등록에 올린 칸은 다시 볼 필요가 없다 — 자동등록이 꺼져 있으면 그냥 넘어간다
+    let regKeys = null;
+    try {
+        const all = [];
+        for (const c of S.results) if (nowMs - recheckLastSeen(c) >= (Number(CONFIG.RECHECK_HOURS) || 24) * 3600000) all.push(...recheckCandRows(c, money.targetProfit));
+        if (all.length) {
+            await markAlreadyRegistered(all, () => true);
+            regKeys = new Set(all.filter(r => r.alreadyReg).map(regKeyOfRow));
+        }
+    } catch (_) { regKeys = null; }
+    const { pick, left } = recheckPick(S.results, money.targetProfit, nowMs, regKeys);
+    stat.picked = pick.length; stat.left = left;
+    if (!pick.length) return stat;
+
+    const prev = { current: S.current, note: S.note };
+    if (mode === 'manual') { _recheckManual = true; S.running = true; S.stopRequested = false; S.lastError = ''; }
+    try {
+        const tabId = await ensureWorkerTab();
+        for (let i = 0; i < pick.length; i++) {
+            if (S.stopRequested) { stat.stopped = true; break; }
+            S.current = { keyword: '🔁 올리기 전 가격 다시 보기', phase: '하루 지난 칸의 값을 다시 보는 중 — ' + String(pick[i].title || '').slice(0, 24),
+                          catalogIndex: i + 1, catalogTotal: pick.length, collected: pick.length, recheck: true };
+            broadcast();
+            let r;
+            try { r = await recheckCatalog(tabId, pick[i], money); }
+            catch (e) {
+                console.debug('[가격 다시 보기] 실패:', e && e.message);
+                r = 'skip';
+            }
+            if (r === 'stop') { stat.stopped = true; break; }
+            if (r === 'blocked') { stat.blocked = true; break; }
+            if (r === 'skip') continue;
+            stat.checked++;
+            if (r === 'fail') stat.failed++; else stat[r]++;
+            if (i < pick.length - 1) await restSleep(rand(CONFIG.CATALOG_DELAY_MIN, CONFIG.CATALOG_DELAY_MAX));
+        }
+        stat.left = left + (pick.length - stat.checked);   // 상한에 걸렸거나 끝까지 못 본 것 — 다음 저장 때
+        console.log('[가격 다시 보기] ' + JSON.stringify(stat));
+        await persist();
+    } finally {
+        if (mode === 'manual') {
+            _recheckManual = false;
+            S.running = false;
+            S.stopRequested = false;
+            S.current = null;
+            S.note = '';
+            if (CONFIG.CLOSE_WORKER_TAB && S.workerTabId && S.queue.length === 0 && S.pending.length === 0) {
+                try { await chrome.tabs.remove(S.workerTabId); } catch (_) {}
+                S.workerTabId = null;
+            }
+        } else {
+            S.current = prev.current; S.note = prev.note;
+        }
+        broadcast();
+    }
+    return stat;
+}
+
+async function exportAll(opts) {
     if (_exportRun) return _exportRun;
-    _exportRun = exportAllInner().finally(() => { _exportRun = null; });
+    _exportRun = exportAllInner(opts || {}).finally(() => { _exportRun = null; });
     return _exportRun;
 }
 
@@ -4267,10 +4512,21 @@ function waitDownloadDone(id, ms) {
     });
 }
 
-async function exportAllInner() {
+async function exportAllInner(opts) {
     if (!S.results.length) return { empty: true };
     const T0 = Date.now();
     const money = await loadMoney();
+
+    // (v5.18) 올리기 전 가격 다시 보기 — 본 지 하루 지난 '올릴 칸' 의 카탈로그만 다시 열어 본다.
+    //   그사이 매입가가 올랐거나 남의 값이 내려 순이익이 모자라면, 아래 순위·등록대기·작업지시서에서 저절로 빠진다.
+    let recheck = null;
+    if (opts && opts.recheck) {
+        try { recheck = await recheckBeforeExport(money, opts.recheck); }
+        catch (e) {
+            console.error('[가격 다시 보기] 오류:', e);
+            try { reportIssue('가격 다시 보기 오류', String(e && e.message || e)); } catch (_) {}
+        }
+    }
 
     // 정렬 순위 (2026-09-04 사용자 지정):
     //  ① 등록가능 + 신뢰도 높음
@@ -4438,7 +4694,7 @@ async function exportAllInner() {
     //  이제 파일을 다 받은 뒤 뒤에서 보낸다.
     reportSourcingToSheet(sorted).catch(() => {});
 
-    return { ms: T3 - T0, regHits: rc.hits || 0, regPartial: !!rc.partial, notDone: !xlsxDone };
+    return { ms: T3 - T0, regHits: rc.hits || 0, regPartial: !!rc.partial, notDone: !xlsxDone, recheck: recheck };
 }
 
 // 작업지시서 본문. 엑셀·CSV 와 같은 숫자에서 나온다 (따로 계산하지 않는다).
@@ -4984,6 +5240,7 @@ async function visitCatalogGroup(keyword, cats, money, resumed) {
         S.current.catalogIndex = i + 1;
         broadcast();
         cat.scrapedAt = new Date().toLocaleString('ko-KR', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+        cat.scrapedMs = Date.now();   // (v5.18) 이 값을 본 시각 — 엑셀 만들 때 하루 지났으면 다시 본다
 
         // [수량 링크 샘플] 키워드마다 첫 카탈로그에서 한 번, 카드에서 읽은 수량 목록을
         //   진단 파일에 남긴다. 네이버가 카드 구조를 바꾸면 여기서 바로 보인다. (v4.91)
@@ -5710,7 +5967,8 @@ async function workerLoop() {
 
         // ----- 마무리: 엑셀 파일 1개 저장 ([전체] 시트 + 키워드별 시트) -----
         if (processedAny && S.results.length) {
-            try { await exportAll(); } catch (e) {
+            //  (v5.18) [중지]로 멈춘 판은 바로 끝낸다 — 다시 보기는 다음 저장 때
+            try { await exportAll({ recheck: S.stopRequested ? '' : 'run' }); } catch (e) {
                 console.error('[엑셀] 저장 실패:', e);
                 S.lastError = '엑셀 저장에 실패했습니다: ' + String(e && e.message || e);
                 try { reportIssue('엑셀 저장 실패', String(e && e.message || e)); } catch (_) {}
