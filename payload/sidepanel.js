@@ -526,6 +526,7 @@ function renderState(s) {
         if (k.noOne) parts.push('1개옵션없음 ' + k.noOne);
         if (k.mismatch) parts.push('제품불일치 ' + k.mismatch);
         if (k.notOfficial) parts.push('공식몰아님 ' + k.notOfficial);
+        if (k.shared) parts.push('다른 수강생 확인으로 안 엶 ' + k.shared);
         sum.hidden = parts.length === 0;
         sum.innerText = '이번 판 — ' + parts.join(' · ');
     }

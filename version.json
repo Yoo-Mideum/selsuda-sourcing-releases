@@ -1,19 +1,19 @@
 {
- "latest": "5.16",
- "note": "카탈로그를 못 읽거나 네이버가 막으면 강사에게 저절로 알려집니다",
+ "latest": "5.17",
+ "note": "다른 수강생이 이미 확인한 카탈로그(리뷰 부족·수량옵션 없음)는 다시 열지 않아 검색이 빨라집니다",
  "url": "https://github.com/Yoo-Mideum/selsuda-sourcing-releases/releases/latest",
  "patch": {
   "base": "https://raw.githubusercontent.com/Yoo-Mideum/selsuda-sourcing-releases/main/payload/",
   "files": [
    {
     "path": "manifest.json",
-    "sha256": "db5d0a638433406a782364d195b1cef434d1027bc78280eca2b5bacb7c3ba0c0",
+    "sha256": "d575e10508d6940a0af052d0970c1b36d217931304fbc4300d148b8136f08b4e",
     "size": 1175
    },
    {
     "path": "background.js",
-    "sha256": "1ffc05941b362aa7a17d63ae5a6bb158a10fc7abb617e1cf2ac00cba53d4d63e",
-    "size": 334398
+    "sha256": "00f9ebee1dbf8e98a28cae977cd2e81e1acd363faf93b5960fadd77eeefbd7be",
+    "size": 340494
    },
    {
     "path": "config.js",
@@ -27,8 +27,8 @@
    },
    {
     "path": "sidepanel.js",
-    "sha256": "ff83b5c7490d10b2ea82c87832719fcfc9db0dbbdcd0f042e464e5b019eb48a0",
-    "size": 39326
+    "sha256": "bb88833030555a01b81fa7025ffb2c4e8000e6bd01ff35622c0ce7d472c4d32a",
+    "size": 39413
    },
    {
     "path": "xlsx.full.min.js",

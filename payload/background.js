@@ -64,6 +64,8 @@ const CONFIG = {
     REVIEW_FILTER: true,          // 켜면: 2주 리뷰가 기준 미만인 카탈로그는 건너뜀
     REVIEW_DAYS: 14,              // 최근 며칠 = 2주
     REVIEW_MIN_COUNT: 10,         // 2주 리뷰가 이 개수 미만이면 건너뜀 (패널에서 바꾼다)
+    SHARE_REVIEW_DAYS: 7,         // (v5.17) 다른 수강생이 확인한 리뷰 수는 7일까지 믿는다 (2주 리뷰는 천천히 바뀐다)
+    SHARE_NOQTY_DAYS: 14,         // (v5.17) "수량 옵션이 아예 없음" 은 14일까지 믿는다
     //  패널에서 고를 수 있는 구간. 100 미만은 10·30·50·70, 500 까지 50 단위, 그 위는 100 단위.
     REVIEW_TIERS: [10, 30, 50, 70, 100, 150, 200, 250, 300, 350, 400, 450, 500,
                    600, 700, 800, 900, 1000],
@@ -158,7 +160,8 @@ function newSkipN() {
         noOne: 0,        // 1개 옵션이 없는데 낱개 신규로도 못 쓴 것
         bundleless: 0,   // 옵션을 읽었는데 2개 이상 묶음이 없음
         mismatch: 0,     // 매입처 실제 상품이 카탈로그와 다름
-        notOfficial: 0   // 화장품인데 매입처가 공식 채널이 아님
+        notOfficial: 0,  // 화장품인데 매입처가 공식 채널이 아님
+        shared: 0        // (v5.17) 다른 수강생이 이미 확인해서 열지 않고 건너뜀 (위 칸들과 겹쳐 센다)
     };
 }
 
@@ -1008,6 +1011,58 @@ if (typeof self !== 'undefined' && self.addEventListener) {
     });
 }
 
+// (v5.17) [카탈로그 사실 공유] 내가 확인한 "바뀌지 않는 사실" 을 강사 서버에 올리고,
+//  카탈로그를 열기 전에 다른 수강생이 이미 확인한 사실을 받아 쓸데없이 여는 것을 줄인다.
+//   - 나누는 것: 최근 리뷰 수(며칠 기준인지) · 수량 옵션이 아예 없음.  판정(PASS)은 나누지 않는다.
+//   - 받은 사실은 내 기준(리뷰 최소 개수 등)으로 다시 판단한다. 낱개 사입을 켠 사람은 '옵션 없음' 으로 거르지 않는다.
+//   - 서버가 안 되면 그냥 평소처럼 연다 (막히지 않게).
+function catIdOf(cat) {
+    const m = String((cat && cat.catalogUrl) || '').match(/catalog\/(\d+)/);
+    return m ? m[1] : '';
+}
+function queueShareFact(fact) {
+    return issueSerial(async () => {
+        if (!fact || !fact.c) return;
+        const st = await chrome.storage.local.get('shareQueue');
+        const q = Array.isArray(st.shareQueue) ? st.shareQueue : [];
+        q.push(Object.assign({ id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), t: Date.now() }, fact));
+        await chrome.storage.local.set({ shareQueue: q.slice(-500) });
+    });
+}
+//  받은 사실 하나로, 내 기준에서 열 필요가 없는지 — '' / 'review' / 'noqty'
+function sharedSkipReason(sh, money, nowMs) {
+    if (!sh) return '';
+    const day = 86400000;
+    const min = Number(money && money.reviewMin) || CONFIG.REVIEW_MIN_COUNT;
+    if (CONFIG.REVIEW_FILTER && sh.rv !== undefined && sh.rv !== null && sh.rv !== '' && isFinite(Number(sh.rv))
+        && Number(sh.rd) === CONFIG.REVIEW_DAYS) {
+        const age = (nowMs - Number(sh.rvAt)) / day;
+        if (age >= -0.01 && age <= CONFIG.SHARE_REVIEW_DAYS && Number(sh.rv) < min) return 'review';
+    }
+    if (Number(sh.none) === 1 && !(money && money.forwardBuy)) {
+        const age = (nowMs - Number(sh.qAt)) / day;
+        if (age >= -0.01 && age <= CONFIG.SHARE_NOQTY_DAYS) return 'noqty';
+    }
+    return '';
+}
+let _shareOff = false;
+async function fetchSharedFacts(cats) {
+    try {
+        if (_shareOff || !isScriptUrlReady()) return {};
+        const ids = [...new Set((cats || []).map(catIdOf).filter(Boolean))].slice(0, 150);
+        if (!ids.length) return {};
+        const st = await chrome.storage.local.get('member');
+        const m = st.member;
+        if (!m || !m.phone || !m.token) return {};
+        const res = await Promise.race([
+            apiCall('catShare', { id: m.phone, token: m.token, ids: JSON.stringify(ids) }),
+            new Promise(r => setTimeout(() => r(null), 8000))
+        ]);
+        if (res && res.code === 'UNKNOWN') { _shareOff = true; return {}; }
+        return (res && res.ok && res.facts && typeof res.facts === 'object') ? res.facts : {};
+    } catch (e) { console.debug('[카탈로그 공유] 받기 건너뜀:', e && e.message); return {}; }
+}
+
 //  (v5.16) 엑셀 저장과 판 마무리가 거의 동시에 부를 수 있다 — 한 줄로 세워 같은 요약을 두 번 보내지 않는다
 let _reportChain = Promise.resolve();
 function reportSourcingToSheet(rows) {
@@ -1020,13 +1075,14 @@ async function reportSourcingInner(rows) {
         if (_sourcingLogOff) return;
         if (!isScriptUrlReady()) return;
         if (!Array.isArray(rows)) rows = [];
-        const stg = await chrome.storage.local.get(['member', 'sentSourcingKeys', 'kwStatQueue', 'issueQueue', 'qualityAgg']);
+        const stg = await chrome.storage.local.get(['member', 'sentSourcingKeys', 'kwStatQueue', 'issueQueue', 'qualityAgg', 'shareQueue']);
         const m = stg.member;
         if (!m || !m.phone) return;
         const kws = Array.isArray(stg.kwStatQueue) ? stg.kwStatQueue.slice(0, 300) : [];
         const issues = Array.isArray(stg.issueQueue) ? stg.issueQueue.slice(0, 100) : [];
         const qa = (stg.qualityAgg && typeof stg.qualityAgg === 'object') ? stg.qualityAgg : null;
         const hasQ = !!(qa && QUALITY_FIELDS.some(f => Number(qa[f]) > 0));
+        const facts = Array.isArray(stg.shareQueue) ? stg.shareQueue.slice(0, 500) : [];
         const sent = new Set(stg.sentSourcingKeys || []);
         const last4 = String(m.phone).replace(/[^0-9]/g, '').slice(-4);
         const pick = [];
@@ -1039,7 +1095,7 @@ async function reportSourcingInner(rows) {
             sent.add(key);                   // 같은 판 안의 중복도 즉시 제외
             if (pick.length >= 400) break;   // 한 번에 최대 400줄 (나머지는 다음 판에)
         }
-        if (!pick.length && !kws.length && !issues.length && !hasQ) return;
+        if (!pick.length && !kws.length && !issues.length && !hasQ && !facts.length) return;
         const compact = pick.map(({ r }) => ({
             k: r.searchKeyword || '',
             t: (r.sellTitle !== undefined ? r.sellTitle : r.title) || '',
@@ -1056,7 +1112,8 @@ async function reportSourcingInner(rows) {
         const res = await apiCall('sourcingLog', {
             id: m.phone, name: m.name || '', last4: last4, token: m.token || '',
             rows: JSON.stringify(compact), kws: JSON.stringify(kws),
-            issues: JSON.stringify(issues), quality: hasQ ? JSON.stringify(qa) : '', ver: appVer()
+            issues: JSON.stringify(issues), quality: hasQ ? JSON.stringify(qa) : '', ver: appVer(),
+            facts: JSON.stringify(facts.map(f => ({ c: f.c, rv: f.rv, rd: f.rd, q: f.q, t: f.t })))
         });
         if (res && res.code === 'UNKNOWN') { _sourcingLogOff = true; return; }
         if (res && res.ok) {
@@ -1079,6 +1136,11 @@ async function reportSourcingInner(rows) {
                     if (more > 0) { x.n = more; left.push(x); }
                 }
                 const patch = { issueQueue: left };
+                if (facts.length) {
+                    const sentF = new Set(facts.map(x => x && x.id));
+                    const cur2 = await chrome.storage.local.get('shareQueue');
+                    patch.shareQueue = (Array.isArray(cur2.shareQueue) ? cur2.shareQueue : []).filter(x => !(x && sentF.has(x.id)));
+                }
                 if (hasQ) {
                     const a = (cur.qualityAgg && typeof cur.qualityAgg === 'object') ? cur.qualityAgg : {};
                     const na = {};
@@ -4913,6 +4975,7 @@ async function visitCatalogGroup(keyword, cats, money, resumed) {
     broadcast();
 
     const visitedNow = [];
+    const shared = await fetchSharedFacts(cats);   // (v5.17) 다른 수강생이 이미 확인한 사실
 
     for (let i = 0; i < cats.length; i++) {
         if (S.stopRequested) break;
@@ -4956,6 +5019,32 @@ async function visitCatalogGroup(keyword, cats, money, resumed) {
             visitedNow.push(cat);
             console.log('[낱개전용] 방문 안 함:', cat.title);
             continue;   // 페이지를 안 열었으니 쉬는 시간도 필요 없다
+        }
+
+        //   (v5.17) 다른 수강생이 최근에 확인한 사실로 내 기준에서 볼 것이 없으면 열지 않는다
+        {
+            const sh = shared[catIdOf(cat)];
+            const why = sharedSkipReason(sh, money, Date.now());
+            if (why === 'review') {
+                cat.collectStatus = '리뷰 부족(공유)';
+                cat.skippedByReview = true;
+                cat.reviewRecent = Number(sh.rv);
+                S.skipN.review++; S.skipN.shared++;
+                S.pending = S.pending.filter(p => p !== cat);
+                console.log('[카탈로그 공유] 리뷰 부족으로 안 엶:', cat.title, '· 최근' + sh.rd + '일 리뷰 ' + sh.rv + '개');
+                continue;
+            }
+            if (why === 'noqty') {
+                cat.options = [];
+                cat.collectStatus = '옵션없음(공유)';
+                computeMargin(cat, money);
+                S.skipN.shared++;
+                S.pending = S.pending.filter(p => p !== cat);
+                S.results.push(cat);
+                visitedNow.push(cat);
+                console.log('[카탈로그 공유] 수량 옵션 없음으로 안 엶:', cat.title);
+                continue;
+            }
         }
 
         try {
@@ -5002,6 +5091,10 @@ async function visitCatalogGroup(keyword, cats, money, resumed) {
                     });
                     rv = rvo && rvo[0] && rvo[0].result;
                 } catch (e) { rv = null; }
+                //  (v5.17) 읽은 리뷰 수를 나눈다 — 못 읽었으면(null) 나누지 않는다. 속도 추정값이 더 크면 그걸로(덜 거르는 쪽)
+                if (rv && isFinite(Number(rv.recentCount))) {
+                    try { queueShareFact({ c: catIdOf(cat), rv: Math.max(Number(rv.recentCount) || 0, Number(rv.projected) || 0), rd: CONFIG.REVIEW_DAYS }); } catch (_) {}
+                }
                 // 첫 카탈로그의 리뷰 영역 구조를 진단 파일에 담는다 (선택자 보정용, 딱 1회)
                 if (i === 0 && rv && rv.sample) {
                     S.failures.push({
@@ -5040,6 +5133,11 @@ async function visitCatalogGroup(keyword, cats, money, resumed) {
             });
             const result = (out && out[0] && out[0].result) || null;
             await captureGolden(tabId, cat, result);   // (v5.16) 정답세트 모으기가 켜져 있을 때만
+            //  (v5.17) 수량 옵션이 있다/아예 없다 를 나눈다 (못 읽은 것·낱개 전용은 나누지 않는다)
+            try {
+                if (result && result.options && result.options.length) queueShareFact({ c: catIdOf(cat), q: 'ok' });
+                else if (result && result.reason === 'no-qty-text' && !cat.soloOnly) queueShareFact({ c: catIdOf(cat), q: 'none' });
+            } catch (_) {}
 
             if (result && result.options && result.options.length) {
                 cat.options = result.options;
@@ -5331,7 +5429,7 @@ async function visitCatalogGroup(keyword, cats, money, resumed) {
     //  리뷰 부족으로 건너뛴 것은 엑셀에 안 남아서, 2회차에 "햇반 23개 중 2개만 보임" 의 이유를 파일로 알 수 없었다.
     try {
         const fate = (c) => {
-            if (c.skippedByReview) return '리뷰 부족(2주 ' + (c.reviewRecent === '' || c.reviewRecent === undefined ? '?' : c.reviewRecent) + (c.reviewMore ? '+' : '') + ')';
+            if (c.skippedByReview) return '리뷰 부족(2주 ' + (c.reviewRecent === '' || c.reviewRecent === undefined ? '?' : c.reviewRecent) + (c.reviewMore ? '+' : '') + ')' + (/공유/.test(String(c.collectStatus || '')) ? ' · 다른 수강생이 확인' : '');
             if (c.soloOnly) return '낱개 전용(카드 1개뿐)';
             if (!visitedNow.includes(c)) return S.stopRequested ? '중지로 못 봄' : '안 봄(대기)';
             const v = c.verdict || c.collectStatus || '?';
