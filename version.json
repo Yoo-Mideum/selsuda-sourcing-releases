@@ -1,19 +1,19 @@
 {
- "latest": "5.15",
- "note": "엑셀 저장 때 키워드 성적이 강사 시트로 함께 갑니다",
+ "latest": "5.16",
+ "note": "카탈로그를 못 읽거나 네이버가 막으면 강사에게 저절로 알려집니다",
  "url": "https://github.com/Yoo-Mideum/selsuda-sourcing-releases/releases/latest",
  "patch": {
   "base": "https://raw.githubusercontent.com/Yoo-Mideum/selsuda-sourcing-releases/main/payload/",
   "files": [
    {
     "path": "manifest.json",
-    "sha256": "6266053cf94393bbd7e025ff8a97722fb5cdf058c04fd369b1226796706e0469",
+    "sha256": "db5d0a638433406a782364d195b1cef434d1027bc78280eca2b5bacb7c3ba0c0",
     "size": 1175
    },
    {
     "path": "background.js",
-    "sha256": "40be30eee41b23a98032dbf491ec9d0ff0cfb5f967acfcf2943a9ea26ac5b79d",
-    "size": 321256
+    "sha256": "1ffc05941b362aa7a17d63ae5a6bb158a10fc7abb617e1cf2ac00cba53d4d63e",
+    "size": 334398
    },
    {
     "path": "config.js",

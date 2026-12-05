@@ -942,15 +942,91 @@ async function queueKwStat(keyword, visited, money, none) {
     } catch (e) { console.debug('[키워드 성적] 쌓기 건너뜀:', e && e.message); }
 }
 
-async function reportSourcingToSheet(rows) {
+// (v5.16) [오류 자동신고] 수강생 PC 에서 생긴 문제를 강사 시트 「소싱오류」·「소싱품질」 로 보낸다.
+//  같은 종류·같은 내용은 한 줄로 묶어 횟수만 센다(최근 100개). 보낼 때는 키워드 성적과 같은 길(sourcingLog)로 간다.
+//  저장소 쓰기가 겹치지 않게 한 줄로 세워 처리한다.
+let _issueChain = Promise.resolve();
+function issueSerial(fn) {
+    const run = _issueChain.then(fn, fn);
+    _issueChain = run.catch(() => {});
+    return _issueChain;
+}
+function issueStamp() {
+    const d = new Date(), p = (n) => String(n).padStart(2, '0');
+    return (d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
+}
+//  숫자만 다른 같은 오류는 한 줄로 묶이게 숫자를 # 로 바꾼다
+function issueKey(msg) { return String(msg || '').replace(/\s+/g, ' ').replace(/\d[\d,.]*/g, '#').trim().slice(0, 300); }
+function reportIssue(kind, msg, ex) {
+    return issueSerial(async () => {
+        const st = await chrome.storage.local.get('issueQueue');
+        const q = Array.isArray(st.issueQueue) ? st.issueQueue : [];
+        const m = issueKey(msg), t = issueStamp(), x = ex ? String(ex).slice(0, 500) : '';
+        const e = q.find(o => o && o.kind === kind && o.msg === m);
+        if (e) { e.n = (Number(e.n) || 1) + 1; e.last = t; if (x) e.ex = x; }
+        else q.push({ id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), kind: String(kind), msg: m, n: 1, first: t, last: t, ex: x });
+        await chrome.storage.local.set({ issueQueue: q.slice(-100) });
+    });
+}
+const QUALITY_FIELDS = ['visited', 'readFail', 'openFail', 'blocked', 'checkFail', 'kwFail'];
+function bumpQuality(field, by) {
+    return issueSerial(async () => {
+        const st = await chrome.storage.local.get('qualityAgg');
+        const a = (st.qualityAgg && typeof st.qualityAgg === 'object') ? st.qualityAgg : {};
+        if (!a.from) a.from = issueStamp();
+        a[field] = (Number(a[field]) || 0) + (by || 1);
+        await chrome.storage.local.set({ qualityAgg: a });
+    });
+}
+//  판이 끝날 때·큰 오류가 났을 때 엑셀 저장을 기다리지 않고 신고만 먼저 보낸다 (10분에 한 번까지)
+let _issueFlushAt = 0;
+function flushIssuesSoon(force) {
+    const now = Date.now();
+    if (!force && now - _issueFlushAt < 10 * 60000) return;
+    _issueFlushAt = now;
+    reportSourcingToSheet([]).catch(() => {});
+}
+//  서비스워커 안에서 잡히지 않은 오류 — 사이드패널이 닫혀 생기는 연결 오류 같은 잡음은 뺀다
+const ISSUE_NOISE = /Receiving end does not exist|message port closed|No tab with id|Tabs cannot be edited|The browser is shutting down|Frame with ID|Extension context invalidated/i;
+if (typeof self !== 'undefined' && self.addEventListener) {
+    self.addEventListener('error', (ev) => {
+        try {
+            const m = String((ev && ev.message) || 'error');
+            if (ISSUE_NOISE.test(m)) return;
+            reportIssue('프로그램 오류', m, ((ev && ev.filename) || '').split('/').pop() + ':' + ((ev && ev.lineno) || ''));
+            flushIssuesSoon();
+        } catch (_) {}
+    });
+    self.addEventListener('unhandledrejection', (ev) => {
+        try {
+            const r = ev && ev.reason;
+            const m = String((r && r.message) || r || 'rejection');
+            if (ISSUE_NOISE.test(m)) return;
+            reportIssue('프로그램 오류', m, String((r && r.stack) || '').split('\n').slice(0, 3).join(' | '));
+            flushIssuesSoon();
+        } catch (_) {}
+    });
+}
+
+//  (v5.16) 엑셀 저장과 판 마무리가 거의 동시에 부를 수 있다 — 한 줄로 세워 같은 요약을 두 번 보내지 않는다
+let _reportChain = Promise.resolve();
+function reportSourcingToSheet(rows) {
+    const run = _reportChain.then(() => reportSourcingInner(rows));
+    _reportChain = run.catch(() => {});
+    return run;
+}
+async function reportSourcingInner(rows) {
     try {
         if (_sourcingLogOff) return;
         if (!isScriptUrlReady()) return;
         if (!Array.isArray(rows)) rows = [];
-        const stg = await chrome.storage.local.get(['member', 'sentSourcingKeys', 'kwStatQueue']);
+        const stg = await chrome.storage.local.get(['member', 'sentSourcingKeys', 'kwStatQueue', 'issueQueue', 'qualityAgg']);
         const m = stg.member;
         if (!m || !m.phone) return;
         const kws = Array.isArray(stg.kwStatQueue) ? stg.kwStatQueue.slice(0, 300) : [];
+        const issues = Array.isArray(stg.issueQueue) ? stg.issueQueue.slice(0, 100) : [];
+        const qa = (stg.qualityAgg && typeof stg.qualityAgg === 'object') ? stg.qualityAgg : null;
+        const hasQ = !!(qa && QUALITY_FIELDS.some(f => Number(qa[f]) > 0));
         const sent = new Set(stg.sentSourcingKeys || []);
         const last4 = String(m.phone).replace(/[^0-9]/g, '').slice(-4);
         const pick = [];
@@ -963,7 +1039,7 @@ async function reportSourcingToSheet(rows) {
             sent.add(key);                   // 같은 판 안의 중복도 즉시 제외
             if (pick.length >= 400) break;   // 한 번에 최대 400줄 (나머지는 다음 판에)
         }
-        if (!pick.length && !kws.length) return;
+        if (!pick.length && !kws.length && !issues.length && !hasQ) return;
         const compact = pick.map(({ r }) => ({
             k: r.searchKeyword || '',
             t: (r.sellTitle !== undefined ? r.sellTitle : r.title) || '',
@@ -979,7 +1055,8 @@ async function reportSourcingToSheet(rows) {
         }));
         const res = await apiCall('sourcingLog', {
             id: m.phone, name: m.name || '', last4: last4, token: m.token || '',
-            rows: JSON.stringify(compact), kws: JSON.stringify(kws)
+            rows: JSON.stringify(compact), kws: JSON.stringify(kws),
+            issues: JSON.stringify(issues), quality: hasQ ? JSON.stringify(qa) : '', ver: appVer()
         });
         if (res && res.code === 'UNKNOWN') { _sourcingLogOff = true; return; }
         if (res && res.ok) {
@@ -990,6 +1067,28 @@ async function reportSourcingToSheet(rows) {
             const sentIds = new Set(kws.map(x => x && x.id));
             const rest = (Array.isArray(now.kwStatQueue) ? now.kwStatQueue : []).filter(x => !(x && sentIds.has(x.id)));
             await chrome.storage.local.set({ sentSourcingKeys: arr, kwStatQueue: rest });
+            //  보낸 만큼만 뺀다 — 보내는 사이 늘어난 횟수·새 오류는 다음에 간다
+            await issueSerial(async () => {
+                const cur = await chrome.storage.local.get(['issueQueue', 'qualityAgg']);
+                const sentN = new Map(issues.map(x => [x && x.id, Number(x && x.n) || 1]));
+                const left = [];
+                for (const x of (Array.isArray(cur.issueQueue) ? cur.issueQueue : [])) {
+                    if (!x) continue;
+                    if (!sentN.has(x.id)) { left.push(x); continue; }
+                    const more = (Number(x.n) || 1) - sentN.get(x.id);
+                    if (more > 0) { x.n = more; left.push(x); }
+                }
+                const patch = { issueQueue: left };
+                if (hasQ) {
+                    const a = (cur.qualityAgg && typeof cur.qualityAgg === 'object') ? cur.qualityAgg : {};
+                    const na = {};
+                    let any = false;
+                    for (const f of QUALITY_FIELDS) { const v = (Number(a[f]) || 0) - (Number(qa[f]) || 0); if (v > 0) { na[f] = v; any = true; } }
+                    if (any) na.from = issueStamp();
+                    patch.qualityAgg = na;
+                }
+                await chrome.storage.local.set(patch);
+            });
         }
     } catch (e) {
         console.debug('[소싱기록 전송] 건너뜀:', e && e.message);
@@ -1345,6 +1444,7 @@ async function blockPause(tabId, where, info) {
     broadcast();
     console.warn('[차단]', msg);
     try { await fileOrderNote('[차단] ' + where + ' · ' + why + ' · ' + waitMin + '분 쉼'); } catch (_) {}
+    try { reportIssue('차단', where + ' · ' + why, waitMin + '분 쉼 (연속 ' + _blockStreak + '번째)'); bumpQuality('blocked'); } catch (_) {}
     try { await chrome.tabs.update(tabId, { active: true }); } catch (_) {}
     try {
         chrome.notifications.create('selsuda-block-' + Date.now(), {
@@ -2290,6 +2390,46 @@ async function scrapeQuantityOptions(maxTries) {
 }
 
 // ------------------------------------------------------------
+// (v5.16) [정답세트] 지금 보고 있는 카탈로그 화면을 "그대로 다시 열 수 있는" 파일로 만든다.
+//   - 스크립트·스타일·그림 주소를 빼서, 나중에 열어도 네이버에 아무 요청도 안 간다.
+//   - 대신 각 칸이 화면에서 어떻게 보였는지(display·visibility)를 칸마다 적어 둬서
+//     프로그램이 쓰는 innerText(줄바꿈) 가 원래 화면과 똑같이 나오게 한다.
+//   - 이 파일로 옵션 읽기를 다시 돌려 정답과 맞춰 본다 (시험_정답세트.js).
+// ------------------------------------------------------------
+function snapshotPageForGolden() {
+    const root = document.documentElement;
+    const clone = root.cloneNode(true);
+    const origs = root.querySelectorAll('*');
+    const clones = clone.querySelectorAll('*');
+    for (let i = 0; i < origs.length && i < clones.length; i++) {
+        const o = origs[i], c = clones[i];
+        if (c.tagName !== o.tagName) continue;
+        let st = '';
+        try {
+            const cs = getComputedStyle(o);
+            st = 'display:' + cs.display;
+            if (cs.visibility !== 'visible') st += ';visibility:' + cs.visibility;
+            if (cs.whiteSpace !== 'normal') st += ';white-space:' + cs.whiteSpace;
+        } catch (_) {}
+        if (st) c.setAttribute('style', st);
+        if (('value' in o) && (o.tagName === 'INPUT' || o.tagName === 'TEXTAREA') && o.type !== 'password') c.setAttribute('value', String(o.value || '').slice(0, 200));
+        if (o.tagName === 'INPUT' && o.type === 'password') c.removeAttribute('value');
+    }
+    clone.querySelectorAll('script, noscript, link, style, iframe, object, embed, base, video, audio, source, template').forEach(e => e.remove());
+    clone.querySelectorAll('meta[http-equiv]').forEach(e => e.remove());
+    clone.querySelectorAll('svg').forEach(e => { while (e.firstChild) e.removeChild(e.firstChild); });
+    for (const e of clone.querySelectorAll('*')) {
+        for (const a of Array.from(e.attributes)) {
+            const n = a.name.toLowerCase();
+            if (n === 'src' || n === 'srcset' || n === 'poster' || n === 'background' || n.indexOf('on') === 0) e.removeAttribute(a.name);
+            else if (n === 'href' && e.tagName !== 'A') e.removeAttribute(a.name);
+            else if (n === 'style' && /url\(/i.test(a.value)) e.setAttribute('style', a.value.replace(/url\([^)]*\)/gi, 'none'));
+        }
+    }
+    return { html: '<!doctype html>\n' + clone.outerHTML, nodes: origs.length, url: location.href, title: document.title };
+}
+
+// ------------------------------------------------------------
 // 특정 수량 옵션을 선택하고, 그 상태의 주소 + 쿠팡 빠른배송 여부를 가져온다.
 //   - 옵션을 다 읽은 "뒤에" 따로 실행한다. 클릭이 페이지 이동을 일으켜도
 //     이미 확보한 가격 데이터는 잃지 않는다.
@@ -3179,6 +3319,7 @@ function selfCheckRow(row, money) {
             }
         });
         console.warn('[검산] 1개 옵션 없는데 판매가 있음:', row.title);
+        try { reportIssue('검산 불일치', '1개 옵션이 없는데 판매가가 있음', row.title + ' ' + row.catalogUrl); bumpQuality('checkFail'); } catch (_) {}
     }
 
     const issues = [];
@@ -3308,6 +3449,7 @@ function reportIssues(row, issues) {
         debug: { issues: issues.join(' / ') }
     });
     console.warn('[검산 불일치]', row.title, issues);
+    try { reportIssue('검산 불일치', issues[0], row.title + ' ' + row.catalogUrl + ' | ' + issues.join(' / ')); bumpQuality('checkFail'); } catch (_) {}
 }
 // ------------------------------------------------------------
 // 엑셀(.xlsx) 저장 (상품 1개 = 1행)
@@ -4897,6 +5039,7 @@ async function visitCatalogGroup(keyword, cats, money, resumed) {
                 args: [CONFIG.OPTION_READ_TRIES]
             });
             const result = (out && out[0] && out[0].result) || null;
+            await captureGolden(tabId, cat, result);   // (v5.16) 정답세트 모으기가 켜져 있을 때만
 
             if (result && result.options && result.options.length) {
                 cat.options = result.options;
@@ -5101,6 +5244,12 @@ async function visitCatalogGroup(keyword, cats, money, resumed) {
                 }
                 if (reason !== 'no-qty-text' && !cat.soloOnly) {
                     S.failures.push({ cat: { title: cat.title, catalogUrl: cat.catalogUrl, collectStatus: cat.collectStatus }, debug: (result && result.debug) || null });
+                    try {
+                        const dbg = (result && result.debug) || {};
+                        reportIssue('수량 읽기실패', reason === 'qty-without-price' ? '수량 글자는 있는데 가격을 못 읽음' : reason,
+                            cat.catalogUrl + ' | ' + String(dbg.near || '').slice(0, 200));
+                        bumpQuality('readFail');
+                    } catch (_) {}
                 }
             }
         } catch (e) {
@@ -5108,6 +5257,7 @@ async function visitCatalogGroup(keyword, cats, money, resumed) {
             cat.options = [];
             cat.collectStatus = /차단으로 못 봄/.test(String(e && e.message)) ? '차단으로 못 봄' : '페이지 열기 실패';
             S.failures.push({ cat: { title: cat.title, catalogUrl: cat.catalogUrl, collectStatus: cat.collectStatus }, debug: { error: String(e && e.message || e) } });
+            try { reportIssue('페이지 열기실패', String(e && e.message || e).slice(0, 120), cat.catalogUrl); bumpQuality('openFail'); } catch (_) {}
         }
 
         // [낱개 사입(순방향)] 네이버 1개 최저가 판매처에서 실제 매입가(최대할인가 − 적립)를 읽어 1~12개 칸을 계산한다 (v4.98)
@@ -5118,6 +5268,7 @@ async function visitCatalogGroup(keyword, cats, money, resumed) {
 
         computeMargin(cat, money);
         selfCheckRow(cat, money);   // 계산이 앞뒤가 맞는지 즉시 검산
+        try { bumpQuality('visited'); } catch (_) {}
 
         // [요약] 이번 판에서 무엇이 왜 빠졌는지 센다 (상품당 한 번만) (v4.91)
         if (!cat._skipCounted) {
@@ -5417,6 +5568,7 @@ async function workerLoop() {
             } catch (e) {
                 if (myGen !== _runGen) break;   // 강제 종료로 깨진 것 — 실패로 적지 않는다
                 console.error('[키워드 처리] 실패:', keyword, e);
+                try { reportIssue('키워드 실패', String(e && e.message || e).slice(0, 150), keyword); bumpQuality('kwFail'); } catch (_) {}
                 S.done.push({ keyword: keyword, total: 0, hits: 0, error: true });
                 S.current = null;
                 await persist();
@@ -5463,6 +5615,7 @@ async function workerLoop() {
             try { await exportAll(); } catch (e) {
                 console.error('[엑셀] 저장 실패:', e);
                 S.lastError = '엑셀 저장에 실패했습니다: ' + String(e && e.message || e);
+                try { reportIssue('엑셀 저장 실패', String(e && e.message || e)); } catch (_) {}
             }
         }
         // 진단 파일은 결과가 하나도 없어도(전부 건너뜀 등) 저장한다 — 원인분석·리뷰필터 보정용
@@ -5492,7 +5645,9 @@ async function workerLoop() {
     } catch (e) {
         console.error('[작업자] 오류:', e);
         S.lastError = '오류가 발생했습니다: ' + String(e && e.message || e);
+        try { reportIssue('작업 오류', String(e && e.message || e), String(e && e.stack || '').split('\n').slice(0, 3).join(' | ')); } catch (_) {}
     } finally {
+        try { flushIssuesSoon(true); } catch (_) {}   // (v5.16) 판이 끝나면 오류·품질 신고를 바로 보낸다
         if (myGen !== _runGen) {               // ⛔ 강제 종료된 판 — 상태는 forceKill 이 이미 정리했다. 건드리지 않는다
             _loopAlive = false;
             S.stopRequested = false;
@@ -5591,8 +5746,48 @@ function coordStartResumePoller() {
 }
 
 // ------------------------------------------------------------
+// (v5.16) [정답세트 모으기] 실행지시의 "정답세트모으기": N 이 켜 두면, 다음 N개 카탈로그를
+//  읽을 때 그 화면 원본(+프로그램이 읽은 값)을 `셀수다결과/정답세트/` 에 저장한다.
+//  이미 열려 있는 화면을 저장만 하므로 네이버에 가는 요청은 하나도 늘지 않는다.
+// ------------------------------------------------------------
+function utf8Base64(str) {
+    const bytes = new TextEncoder().encode(str);
+    let bin = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    return btoa(bin);
+}
+async function captureGolden(tabId, cat, result) {
+    try {
+        const st = await chrome.storage.local.get('goldenLeft');
+        const left = Number(st.goldenLeft) || 0;
+        if (left <= 0) return;
+        await chrome.storage.local.set({ goldenLeft: left - 1 });
+        const r = await chrome.scripting.executeScript({ target: { tabId: tabId }, func: snapshotPageForGolden });
+        const snap = r && r[0] && r[0].result;
+        if (!snap || !snap.html) return;
+        const meta = {
+            url: cat.catalogUrl || snap.url, title: cat.title || '', keyword: cat.searchKeyword || '',
+            at: new Date().toISOString(), ver: appVer(), nodes: snap.nodes,
+            read: result ? { options: result.options || [], groupName: result.groupName || '', reason: result.reason || '' } : null
+        };
+        //  뜻 없는 글자로 끝나지 않게, 정보는 맨 끝의 json 칸에 넣는다(스크립트로 돌지 않는 종류)
+        const json = JSON.stringify(meta).replace(/</g, '\\u003c');
+        const html = snap.html.replace(/<\/html>\s*$/i, '') + '\n<script type="application/json" id="selsuda-golden">' + json + '</script>\n</html>';
+        const d = new Date(), p2 = (n) => String(n).padStart(2, '0');
+        const idm = String(cat.catalogUrl || '').match(/catalog\/(\d+)/);
+        const name = d.getFullYear() + p2(d.getMonth() + 1) + p2(d.getDate()) + '_' + p2(d.getHours()) + p2(d.getMinutes()) + p2(d.getSeconds())
+                   + '_' + (idm ? idm[1] : 'cat');
+        await chrome.downloads.download({
+            url: 'data:text/html;base64,' + utf8Base64(html),
+            filename: '셀수다결과/정답세트/' + name + '.html', conflictAction: 'uniquify', saveAs: false
+        });
+        console.log('[정답세트] 저장:', name, '(남은 ' + (left - 1) + '개)');
+    } catch (e) { console.debug('[정답세트] 건너뜀:', e && e.message); }
+}
+
+// ------------------------------------------------------------
 // 📄 실행지시 파일 — 확장 폴더의 `실행지시.json` 을 따른다. 패널 없이 돌릴 때 쓴다 (클로드 점검·예약 실행). (v4.98)
-//   { "id": "아무 글자", "키워드": ["닥터지 토너"], "기록무시": true, "기록비우기": false, "새로고침": false, "꼬리물기": true }
+//   { "id": "아무 글자", "키워드": ["닥터지 토너"], "기록무시": true, "기록비우기": false, "새로고침": false, "꼬리물기": true, "정답세트모으기": 30 }
 //   - 같은 id 는 한 번만 따른다 (chrome.storage.local.fileOrderDone). 다시 돌리려면 id 를 바꾼다.
 //   - 기록무시: 1개월 재검색 제한을 그 키워드만 푼다.   기록비우기: 패널의 🧹 와 같다.   새로고침: 확장을 다시 켠다.
 //   - 돌고 있는 중이면 끝난 뒤 다음 확인(1분마다) 때 따른다.
@@ -5649,6 +5844,11 @@ async function maybeRunFileOrder() {
             did.push('기록 비움');
         }
         S.noTail = (j.꼬리물기 === false);   // 이 지시에서만 꼬리물기(자동추가 키워드)를 끈다 — 점검용
+        if (j.정답세트모으기 !== undefined) {   // (v5.16) 다음 N개 카탈로그 화면을 정답세트로 저장 (0 이면 끔)
+            const n = Math.max(0, Math.min(200, Math.floor(Number(j.정답세트모으기) || 0)));
+            await chrome.storage.local.set({ goldenLeft: n });
+            did.push(n ? '정답세트 모으기 ' + n + '개 켬' : '정답세트 모으기 끔');
+        }
         const kws = Array.isArray(j.키워드) ? j.키워드.map(x => String(x).trim()).filter(Boolean) : [];
         if (j.기록무시 && kws.length) {
             const sh = await chrome.storage.local.get('kwHistory');
