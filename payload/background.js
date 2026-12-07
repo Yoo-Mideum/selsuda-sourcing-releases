@@ -150,8 +150,69 @@ const S = {
     update: null,     // [업데이트] { latest, ready, note } — 새 버전이 있을 때만 채워진다
     updCheckedAt: 0,  // 마지막으로 새 버전을 확인한 시각 (저장 안 함)
     lastStateAt: 0,   // 패널이 마지막으로 상태를 물어본 시각 = 패널이 열려 있나 (저장 안 함)
-    sessionStartMs: 0 // 지금 켜져 있는 작업 구간의 시작 시각 (저장 안 함)
+    sessionStartMs: 0, // 지금 켜져 있는 작업 구간의 시작 시각 (저장 안 함)
+    pace: newPace()   // (v5.22) 이 PC에서 잰 속도 — 남은 시간 계산용. [기록 비우기] 해도 남긴다
 };
+
+// ── [남은 예상 시간] (v5.22, 루크) ──
+//  이 PC에서 실제로 잰 속도로 센다 (PC·네트워크·리뷰 수마다 다르다).
+//   catMs : 카탈로그 하나에 걸린 시간 (쉬는 간격 포함)
+//   kwMs  : 키워드 하나를 시작해서 카탈로그를 보기 시작할 때까지 (키워드 사이 쉬기 + 검색)
+//   cats  : 키워드 하나에서 새로 보는 카탈로그 수 (이미 본 것은 빠진다)
+//  잴 때마다 조금씩(20%) 따라간다. 네이버에 막혀 쉰 시간처럼 5분 넘는 한 번은 빼고 잰다.
+const PACE_DEFAULT = { catMs: 20000, kwMs: 45000, cats: 25 };   // 아직 못 쟀을 때 쓰는 값 (대략)
+const PACE_MAX_GAP = 5 * 60000;
+function newPace() { return { catMs: 0, nCat: 0, kwMs: 0, nKw: 0, cats: 0, nKws: 0 }; }
+function paceAvg(old, n, v) { return n > 0 ? old + (v - old) * 0.2 : v; }
+const _pace = { lastCatAt: 0, groupEndAt: 0, kwSince: 0, kwCats: -1 };   // 저장 안 함
+// 키워드 하나를 시작할 때 — 앞 키워드에서 본 카탈로그 수를 잰다
+function paceKeywordStart() {
+    const p = S.pace;
+    if (_pace.kwCats >= 0) { p.cats = paceAvg(p.cats, p.nKws, _pace.kwCats); p.nKws++; }
+    _pace.kwCats = 0;
+    _pace.kwSince++;
+}
+// 카탈로그 묶음을 보기 시작할 때 — 지난 묶음이 끝난 뒤부터 걸린 시간을 키워드 수로 나눈다
+function paceGroupStart(n, now) {
+    const p = S.pace;
+    if (_pace.groupEndAt && _pace.kwSince > 0) {
+        const per = (now - _pace.groupEndAt) / _pace.kwSince;
+        if (per > 0 && per < PACE_MAX_GAP) { p.kwMs = paceAvg(p.kwMs, p.nKw, per); p.nKw++; }
+    }
+    _pace.kwSince = 0;
+    if (_pace.kwCats >= 0) _pace.kwCats += n;
+    _pace.lastCatAt = now;
+}
+// 다음 카탈로그로 넘어갈 때 — 앞 카탈로그에 걸린 시간
+function paceCatTick(now) {
+    const p = S.pace;
+    if (_pace.lastCatAt) {
+        const d = now - _pace.lastCatAt;
+        if (d > 0 && d < PACE_MAX_GAP) { p.catMs = paceAvg(p.catMs, p.nCat, d); p.nCat++; }
+    }
+    _pace.lastCatAt = now;
+}
+function paceGroupEnd(now) {
+    paceCatTick(now);          // 마지막 카탈로그도 잰다
+    _pace.lastCatAt = 0;
+    _pace.groupEndAt = now;
+}
+// 남은 시간. cur = S.current, queueLen = 대기줄 키워드 수.
+//  rough = 아직 충분히 못 재서 기본값을 섞어 쓴 것
+function estimateEta(cur, queueLen, pace) {
+    const p = pace || {};
+    const catMs = p.nCat >= 3 ? p.catMs : PACE_DEFAULT.catMs;
+    const kwMs = p.nKw >= 2 ? p.kwMs : PACE_DEFAULT.kwMs;
+    const cats = p.nKws >= 2 ? p.cats : PACE_DEFAULT.cats;
+    const rough = !(p.nCat >= 10 && p.nKw >= 2 && p.nKws >= 2);
+    let curMs = 0;
+    const total = Number(cur && cur.catalogTotal) || 0, idx = Number(cur && cur.catalogIndex) || 0;
+    if (total > 0) curMs = Math.max(0, total - idx + 0.5) * catMs;     // 보고 있는 것은 반쯤 끝났다고 본다
+    else if (cur && !cur.recheck) curMs = kwMs + cats * catMs;          // 아직 검색 중
+    const q = (cur && cur.recheck) ? 0 : Math.max(0, Number(queueLen) || 0);
+    const allMs = curMs + q * (kwMs + cats * catMs);
+    return { curMs: Math.round(curMs), allMs: Math.round(allMs), queueN: q, rough: rough };
+}
 
 // 건너뛴 이유를 세는 칸. 규칙을 새로 넣었을 때 "너무 많이 거르고 있지 않은지"를
 // 바로 보려면, 몇 개를 왜 버렸는지가 숫자로 남아 있어야 한다. (v4.91)
@@ -306,7 +367,9 @@ function publicState() {
         topFinds: topFinds(10),
         update: S.update || null,
         appVer: appVer(),
-        runActiveMs: S.runActiveMs + (S.running && S.sessionStartMs ? Date.now() - S.sessionStartMs : 0)
+        runActiveMs: S.runActiveMs + (S.running && S.sessionStartMs ? Date.now() - S.sessionStartMs : 0),
+        //  (v5.22) 남은 예상 시간 — 도는 중이고 막혀 쉬는 중·중지 중이 아닐 때만
+        eta: (S.running && !S.blocked && !S.stopRequested && S.current) ? estimateEta(S.current, S.queue.length, S.pace) : null
     };
 }
 
@@ -438,7 +501,8 @@ async function persist() {
                        current: (S.current && !S.current.recheck) ? String(S.current.keyword || '') : '',   // 하고 있던 키워드 (죽으면 대기줄 맨 앞으로 되돌린다)
                        workerTabId: S.workerTabId || null,                           // 작업 창 — 같은 창을 다시 쓴다 (2개 뜨는 것 방지)
                        userStopped: !!S.userStopped,                                 // 사람이 [중지]를 눌러 멈춘 판은 저절로 되살리지 않는다
-                       haltedFor: S.haltedFor || '', haltAt: _haltAt || 0 },        // 로그인·회원 멈춤은 5분 간격 규칙을 다시 켜져도 지킨다
+                       haltedFor: S.haltedFor || '', haltAt: _haltAt || 0,
+                       pace: S.pace },   // (v5.22) 이 PC에서 잰 속도        // 로그인·회원 멈춤은 5분 간격 규칙을 다시 켜져도 지킨다
             v2results: { results: slim, failures: S.failures }
         });
     } catch (e) { console.error('[저장] 실패:', e); }
@@ -468,6 +532,7 @@ async function persist() {
             S.userStopped = !!st.v2queue.userStopped;
             S.haltedFor = st.v2queue.haltedFor || '';
             _haltAt = Number(st.v2queue.haltAt) || 0;
+            S.pace = Object.assign(newPace(), st.v2queue.pace || {});
         }
         if (st.v2results) {
             S.results = st.v2results.results || [];
@@ -4948,6 +5013,7 @@ async function exportFailReport() {
 // ------------------------------------------------------------
 async function processKeyword(keyword, money) {
     S.current = { keyword: keyword, phase: '검색 중', catalogIndex: 0, catalogTotal: 0, collected: 0 };
+    paceKeywordStart();   // (v5.22) 남은 시간 재기
     S.note = '';
     broadcast();
 
@@ -5375,11 +5441,13 @@ async function visitCatalogGroup(keyword, cats, money, resumed) {
 
     const visitedNow = [];
     const shared = await fetchSharedFacts(cats);   // (v5.17) 다른 수강생이 이미 확인한 사실
+    paceGroupStart(cats.length, Date.now());       // (v5.22) 남은 시간 재기
 
     for (let i = 0; i < cats.length; i++) {
         if (S.stopRequested) break;
         const cat = cats[i];
 
+        if (i > 0) paceCatTick(Date.now());
         S.current.catalogIndex = i + 1;
         broadcast();
         cat.scrapedAt = new Date().toLocaleString('ko-KR', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
@@ -5848,7 +5916,7 @@ async function visitCatalogGroup(keyword, cats, money, resumed) {
             debug: { sampleHtml: cats.map((c, k) => (k + 1) + '. ' + String(c.title || '').slice(0, 40) + ' | ' + (c.nvMid || '') + ' | ' + fate(c)).join('\n') }
         });
     } catch (e) { console.debug('[키워드 요약] 실패:', e && e.message); }
-
+    paceGroupEnd(Date.now());   // (v5.22) 남은 시간 재기
 
     const allDone = !S.queue.length && !S.pending.length && !S.stopRequested;
     await updateModal(tabId, {

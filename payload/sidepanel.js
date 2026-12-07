@@ -531,6 +531,15 @@ function recheckText(rc) {
     return parts.join('\n');
 }
 
+// (v5.22) 남은 시간을 사람 말로: 1분 안 · 약 7분 · 약 1시간 20분
+function etaText(ms) {
+    const m = Math.round((Number(ms) || 0) / 60000);
+    if (m < 1) return '1분 안';
+    if (m < 60) return '약 ' + m + '분';
+    const h = Math.floor(m / 60), r = m % 60;
+    return '약 ' + h + '시간' + (r ? ' ' + r + '분' : '');
+}
+
 function renderState(s) {
     _lastState = s;
     // 현재 추적 중
@@ -544,18 +553,25 @@ function renderState(s) {
             const idx = s.current.catalogIndex || 0;
             const pct = total > 0 ? Math.round((idx / total) * 100) : 0;
             $('bar-fill').style.width = pct + '%';
+            const eta = s.eta;   // (v5.22) 남은 예상 시간
             $('bar-nums').innerText = total > 0
-                ? ('카탈로그 ' + idx + ' / ' + total + ' (' + pct + '%)')
+                ? ('카탈로그 ' + idx + ' / ' + total + ' (' + pct + '%)' + (eta ? ' · ' + etaText(eta.curMs) + ' 남음' : ''))
                 : '카탈로그 목록을 모으는 중...';
+            const el = $('eta-line');
+            el.hidden = !(eta && eta.queueN > 0);
+            if (!el.hidden) el.innerText = '대기줄 ' + eta.queueN + '개까지 ' + etaText(eta.allMs)
+                + (eta.rough ? ' (대략)' : '');
         } else {
             // 시작 준비 단계 (회원 확인 / 네이버 확인 / 페이지 열기)
             $('now-keyword').innerText = '준비 중';
             $('now-phase').innerText = s.note || '시작 준비 중...';
             $('bar-fill').style.width = '0%';
             $('bar-nums').innerText = '잠시만요, 토끼가 신발끈을 묶고 있어요 🐇';
+            $('eta-line').hidden = true;
         }
         if (s.stopRequested) {
             $('now-phase').innerText = '🛑 중지하는 중... 읽던 카탈로그만 마무리해요';
+            $('eta-line').hidden = true;
         }
     } else {
         $('now-running').hidden = true;
